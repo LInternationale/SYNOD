@@ -402,6 +402,15 @@ fn cloud_drafts_survive_device_changes_and_diverging_edits() -> io::Result<()> {
     assert_eq!(drafts::save(&a, &team, repo, &initial)?, primary);
     let (mut found, _) = drafts::discover(&b, &team, repo, actor)?;
     assert_eq!(found.len(), 1);
+    assert!(drafts::discover(&b, &team, repo, "other-actor").is_err());
+    let other = NewTeam::empty("team-other", vec![]).unwrap();
+    assert!(drafts::save(&b, &other, repo, &initial).is_err());
+    let mut invalid = initial.draft.clone();
+    invalid.cloud = Some(synod::application::letters::CloudDraft {
+        copy: "../other".into(),
+        ..primary.clone()
+    });
+    assert!(drafts::save(&b, &team, repo, &operation(invalid)?).is_err());
     let mut second = found.pop().unwrap();
     assert_eq!(second.attachments[0].bytes, [0, 255]);
     assert_eq!(second.cloud.as_ref(), Some(&primary));
@@ -415,6 +424,25 @@ fn cloud_drafts_survive_device_changes_and_diverging_edits() -> io::Result<()> {
     assert_eq!(drafts::save(&b, &team, repo, &stale)?, fork);
     let (all, _) = drafts::discover(&a, &team, repo, actor)?;
     assert_eq!(all.len(), 2);
+    // Both a cold and a warm reader must resolve each branch at its own tip.
+    let cold = root.join("cold");
+    for _ in 0..2 {
+        let (copies, sealed) = drafts::discover(&cold, &team, repo, actor)?;
+        assert!(copies == all);
+        assert!(sealed.is_empty());
+        let main = Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["rev-parse", "main"])
+            .output()?;
+        let fetched = Command::new("git")
+            .arg("-C")
+            .arg(cold.join("teams").join(team.id()).join("repo.git"))
+            .args(["rev-parse", "FETCH_HEAD"])
+            .output()?;
+        assert!(main.status.success() && fetched.status.success());
+        assert_eq!(fetched.stdout, main.stdout);
+    }
     assert!(
         drafts::discover(&a, &team, repo, "member-bob")?
             .0

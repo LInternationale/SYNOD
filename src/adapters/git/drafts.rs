@@ -10,6 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod discovery;
+
 fn safe(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
@@ -161,29 +163,18 @@ fn discover_at(
             }
         })?,
     )?;
+    let published: std::collections::BTreeSet<_> = published.lines().collect();
     let prefix = format!("refs/heads/drafts/{actor}/");
     let refs = decode(git(
         &dir,
         &["ls-remote", "--refs", "--", remote, &format!("{prefix}*")],
     )?)?;
+    let tips = discovery::parse(&refs, &prefix, main.len())?;
+    discovery::fetch_missing(&tips, remote, |args| git(dir, args))?;
     let mut drafts = Vec::new();
-    for line in refs.lines() {
-        let (_, reference) = line
-            .split_once('\t')
-            .ok_or_else(|| io::Error::other("Invalid remote reference"))?;
-        let (letter, copy) = reference
-            .strip_prefix(&prefix)
-            .and_then(|s| s.split_once('/'))
-            .ok_or_else(|| io::Error::other("Unexpected draft reference"))?;
-        if !safe(letter) || !safe(copy) {
-            return Err(io::Error::other("Invalid draft reference"));
-        }
-
-        git(&dir, &["fetch", "--no-tags", "--", remote, reference])?;
-        let revision = decode(git(&dir, &["rev-parse", "FETCH_HEAD"])?)?
-            .trim()
-            .to_owned();
-        if published.lines().any(|id| id == letter) {
+    for tip in tips {
+        let letter = &tip.letter;
+        if published.contains(letter.as_str()) {
             let prefix = format!("letters/{letter}/");
             let difference = git(
                 &dir,
@@ -192,7 +183,7 @@ fn discover_at(
                     "--name-only",
                     "-z",
                     &main,
-                    &revision,
+                    &tip.revision,
                     "--",
                     &format!("{prefix}envelope.json"),
                     &format!("{prefix}body.md"),
@@ -200,19 +191,11 @@ fn discover_at(
                 ],
             )?;
             if difference.is_empty() {
-                sealed.insert((letter.to_owned(), copy.to_owned()));
+                sealed.insert((tip.letter, tip.copy));
                 continue;
             }
         }
-        drafts.push(load(
-            &dir,
-            actor,
-            CloudDraft {
-                letter: letter.into(),
-                copy: copy.into(),
-                revision,
-            },
-        )?);
+        drafts.push(load(dir, actor, tip)?);
     }
     Ok((drafts, sealed))
 }

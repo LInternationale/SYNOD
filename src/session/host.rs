@@ -454,37 +454,35 @@ pub(super) fn perform_observed(
                     local.push((draft, copy))
                 }
             }
-            let remote = crate::adapters::git::drafts::discover_verified(
+            let (drafts, sent) = crate::adapters::git::drafts::discover_verified(
                 &roots.state,
                 &team.team,
                 &team.remote,
                 entry.actor(&team),
-            );
-            if let Ok((drafts, sent)) = remote {
-                local.retain(|(d, copy)| {
-                    copy.join("save-pending.json").exists()
-                        || !d
-                            .cloud
-                            .as_ref()
-                            .is_some_and(|c| sent.contains(&(c.letter.clone(), c.copy.clone())))
-                });
-                for mut draft in drafts {
-                    if let Some((stored, copy)) = local.iter_mut().find(|(d, _)| {
-                        d.cloud
-                            .as_ref()
-                            .zip(draft.cloud.as_ref())
-                            .is_some_and(|(a, b)| a.copy == b.copy && a.letter == b.letter)
-                    }) {
-                        if !copy.join("save-pending.json").exists() && stored.cloud != draft.cloud {
-                            draft.reference = stored.reference.clone();
-                            write_local(&copy.join("editing.json"), &draft)?;
-                            *stored = draft;
-                        }
-                    } else {
-                        let copy = editing_copy(&base, &mut draft)?;
+            )?;
+            local.retain(|(d, copy)| {
+                copy.join("save-pending.json").exists()
+                    || !d
+                        .cloud
+                        .as_ref()
+                        .is_some_and(|c| sent.contains(&(c.letter.clone(), c.copy.clone())))
+            });
+            for mut draft in drafts {
+                if let Some((stored, copy)) = local.iter_mut().find(|(d, _)| {
+                    d.cloud
+                        .as_ref()
+                        .zip(draft.cloud.as_ref())
+                        .is_some_and(|(a, b)| a.copy == b.copy && a.letter == b.letter)
+                }) {
+                    if !copy.join("save-pending.json").exists() && stored.cloud != draft.cloud {
+                        draft.reference = stored.reference.clone();
                         write_local(&copy.join("editing.json"), &draft)?;
-                        local.push((draft, copy))
+                        *stored = draft;
                     }
+                } else {
+                    let copy = editing_copy(&base, &mut draft)?;
+                    write_local(&copy.join("editing.json"), &draft)?;
+                    local.push((draft, copy))
                 }
             }
             let drafts: Vec<_> = local.into_iter().map(|(d, _)| d).collect();
@@ -1174,6 +1172,107 @@ fn store_profile(
         .insert("profile".into(), serde_json::to_value(&p)?);
     save_session(&config, file, preserve_slots)?;
     Ok(Reply::Team(Some(p)))
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_updates_a_copy_in_place_and_hides_it_after_sending() -> io::Result<()> {
+        use crate::adapters::git::drafts;
+        let root = std::env::temp_dir().join(format!("synod-refresh-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let file = root.join("client.json");
+        bootstrap::initialize(&file, &root.join("reader"), &root.join("work"))?;
+        let remote = root.join("team.git");
+        let url = remote.to_str().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--bare", url])
+                .output()?
+                .status
+                .success()
+        );
+        let team: crate::application::setup::NewTeam =
+            serde_json::from_str(include_str!("../../tests/fixtures/v1/team/team.json"))?;
+        let writer = root.join("writer");
+        let actor = "member-alice";
+        operations::publish_initial(&writer, url, &team, &operations::freeze_initial(actor)?)?;
+        save_profile(
+            ClientConfig::read(&file)?,
+            &file,
+            Profile {
+                team: team.clone(),
+                human: actor.into(),
+                assistant: String::new(),
+                remote: url.into(),
+            },
+        )?;
+        let refresh = || -> io::Result<Vec<Draft>> {
+            perform(&file, Request::Published)?;
+            match perform(&file, Request::Drafts)? {
+                Reply::Drafts(rows) => Ok(rows),
+                _ => Err(io::Error::other("Expected draft rows")),
+            }
+        };
+        let freeze = |draft| operations::FrozenSend::new(actor, team.id(), draft);
+        let mut draft = Draft {
+            title: "Research".into(),
+            to: "member-chen".into(),
+            ..Draft::default()
+        };
+        draft.cloud = Some(drafts::save(&writer, &team, url, &freeze(draft.clone())?)?);
+        let first = refresh()?;
+        assert_eq!(first.len(), 1);
+        assert!(refresh()? == first);
+        draft.body = "Updated from a second device".into();
+        draft.cloud = Some(drafts::save(&writer, &team, url, &freeze(draft.clone())?)?);
+        let updated = refresh()?;
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].reference, first[0].reference);
+        assert_eq!(updated[0].body, draft.body);
+        operations::send_letter(&writer, &team, url, &freeze(draft)?)?;
+        assert!(refresh()?.is_empty());
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn failed_discovery_reports_the_error_and_preserves_the_last_list() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("synod-unlisted-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let file = root.join("client.json");
+        let roots = bootstrap::initialize(&file, &root.join("state"), &root.join("work"))?;
+        let team: crate::application::setup::NewTeam =
+            serde_json::from_str(include_str!("../../tests/fixtures/v1/team/team.json"))?;
+        let base = roots
+            .state
+            .join("teams")
+            .join(team.id())
+            .join("drafts/member-alice");
+        fs::create_dir_all(&base)?;
+        let list = base.join("current-list.json");
+        let prior = [Draft {
+            reference: "letter-local-1".into(),
+            title: "Last verified copy".into(),
+            ..Draft::default()
+        }];
+        write_local(&list, &prior)?;
+        save_profile(
+            ClientConfig::read(&file)?,
+            &file,
+            Profile {
+                team,
+                human: "member-alice".into(),
+                assistant: String::new(),
+                remote: root.join("unavailable.git").display().to_string(),
+            },
+        )?;
+        assert!(perform(&file, Request::Drafts).is_err());
+        let cached = cached_query(&file, &Request::Drafts, Entry::Human)?;
+        assert!(matches!(cached, Some(Reply::Drafts(rows)) if rows == prior));
+        fs::remove_dir_all(root)
+    }
 }
 
 #[cfg(test)]
