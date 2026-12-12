@@ -1,6 +1,9 @@
 //! Shared geometry for keyboard, pointer and the one-row bulletin renderer.
 use super::{BUTTONS, BoardRows, Bulletin, Choice, Control, Focus, Kind, Results, Row, ThemeColor};
+mod hits;
+use super::search::Terms;
 use crate::tui;
+use hits::Field;
 use ratatui::{
     Frame,
     layout::Rect,
@@ -162,8 +165,8 @@ fn header(
     );
 }
 
-fn metadata(row: &Row<'_>, columns: usize) -> String {
-    match &row.kind {
+fn metadata<'a>(row: &'a Row<'_>, columns: usize, sender: Field<'a>, style: Style) -> Line<'a> {
+    let label = match &row.kind {
         Kind::Draft(_) => "草稿".into(),
         Kind::Failed(_) => "寄送失败".into(),
         Kind::Sending { .. } => "寄送中".into(),
@@ -175,20 +178,35 @@ fn metadata(row: &Row<'_>, columns: usize) -> String {
                 ""
             };
             let from_width = (columns - 3) * 2 / 5;
-            let from = clipped(&m.from, from_width);
+            let mut from = sender.line(from_width, style);
             let to = clipped(&m.to, columns - from_width - 3 - width(note));
-            let pad = " ".repeat(from_width - width(&from));
-            format!("{pad}{from} → {to}{note}")
+            let pad = " ".repeat(from_width - from.width());
+            from.spans.insert(0, Span::raw(pad));
+            from.push_span(Span::styled(format!(" → {to}{note}"), style));
+            return from;
+        }
+        Kind::Published(_) if sender.matched() => {
+            return sender.line(columns, style).right_aligned();
         }
         Kind::Published(m) if m.from_me => format!("发给 {}", m.to),
         Kind::Published(m) if m.cc_me && !m.to_me => format!("抄送自 {}", m.from),
         Kind::Published(m) => format!("来自 {}", m.from),
-    }
+    };
+    Line::styled(clipped(&label, columns).into_owned(), style).right_aligned()
 }
 
-fn render_row(frame: &mut Frame<'_>, area: Rect, row: &Row<'_>, selected: bool, color: ThemeColor) {
+fn render_row(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    row: &Row<'_>,
+    selected: bool,
+    color: ThemeColor,
+    terms: &Terms,
+) {
     let total = usize::from(area.width);
+    let sender = Field::new(row.sender(), terms);
     let meta_width = match total {
+        24..=37 if sender.matched() => total / 3,
         0..=37 => 0,
         38..=65 => (total / 3).min(20),
         _ => (total * 2 / 5).min(40),
@@ -200,11 +218,6 @@ fn render_row(frame: &mut Frame<'_>, area: Rect, row: &Row<'_>, selected: bool, 
         Kind::Published(m) if m.unread => "*",
         Kind::Published(_) => " ",
     };
-    let title = if row.title.trim().is_empty() {
-        "无标题"
-    } else {
-        row.title.as_ref()
-    };
     let accent = Style::default().fg(color.rgb());
     let emphasis = Style::default().add_modifier(Modifier::BOLD);
     let title_style = if selected {
@@ -214,44 +227,43 @@ fn render_row(frame: &mut Frame<'_>, area: Rect, row: &Row<'_>, selected: bool, 
     } else {
         Style::default()
     };
-    let meta = if meta_width == 0 {
-        String::new()
+    let meta_style = if selected || matches!(row.kind, Kind::Failed(_)) {
+        accent
     } else {
-        metadata(row, meta_width)
+        dim()
     };
-    let subject_width = if meta.is_empty() {
+    let meta = if meta_width > 0 {
+        metadata(row, meta_width, sender, meta_style)
+    } else {
+        Line::default()
+    };
+    let subject_width = if meta.width() == 0 {
         total
     } else {
         total - meta_width - 2
     };
-    let subject = clipped(title, subject_width.saturating_sub(2));
+    let limit = subject_width.saturating_sub(2);
+    let subject = if row.title.trim().is_empty() {
+        Line::styled(clipped("无标题", limit), title_style)
+    } else {
+        Field::new(&row.title, terms).line(limit, title_style)
+    };
     let mut line = vec![
         Span::styled(mark, if selected { title_style } else { accent }),
         Span::styled(" ", title_style),
-        Span::styled(subject, title_style),
     ];
+    line.extend(subject.spans);
     if selected {
         line.push(Span::styled(" ", title_style));
     }
     frame.render_widget(Line::from(line), area);
-    if !meta.is_empty() {
-        let style = if selected || matches!(row.kind, Kind::Failed(_)) {
-            accent
-        } else {
-            dim()
-        };
+    if meta.width() != 0 {
         let target = Rect {
             x: area.right() - meta_width as u16,
             width: meta_width as u16,
             ..area
         };
-        let line = Line::styled(clipped(&meta, meta_width), style);
-        let aligned = if meta_width >= 25 && matches!(row.kind, Kind::Published(_)) {
-            line
-        } else {
-            line.right_aligned()
-        };
-        frame.render_widget(aligned, target);
+        frame.render_widget(meta, target);
     }
 }
 
@@ -387,6 +399,7 @@ impl Bulletin {
                 row,
                 focus && Some(i) == results.selected,
                 color,
+                &results.terms,
             );
         }
         tui::scroll_gutter(
@@ -609,6 +622,44 @@ mod tests {
                 if available == 12 { "/" } else { " " }
             );
             assert!((available..40).all(|x| buffer[(x, 8)].symbol() == " "));
+        }
+    }
+
+    #[test]
+    fn a_matching_author_is_visible_even_when_the_address_would_show_only_the_recipient() {
+        let mail = [
+            letter("one", "Alice report", "a", "a"),
+            letter("two", "Other", "a", "c"),
+        ];
+        let rows = BoardRows::local("a", &ROSTER, &mail, &[], &[], "", Filter::default());
+        let mut board = Bulletin::default();
+        for ch in "/ALICE".chars() {
+            board.handle(
+                Event::Key(KeyCode::Char(ch).into()),
+                Rect::new(0, 0, 80, 10),
+                &rows,
+            );
+        }
+        for columns in [23, 24, 30, 48, 80] {
+            let mut terminal = Terminal::new(TestBackend::new(columns, 10)).unwrap();
+            terminal.draw(|f| board.render(f, &rows)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let marked = |row: u16| {
+                (0..columns)
+                    .map(|col| &buffer[(col, row)])
+                    .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+            };
+            if columns < 24 {
+                assert_eq!(marked(3), "Alice");
+                assert_eq!(marked(4), "");
+            } else {
+                assert_eq!(marked(3), "AliceAlice");
+                assert_eq!(marked(4), "Alice");
+            }
+            assert_eq!(buffer[(2, 3)].bg, ThemeColor::default().rgb());
+            assert_eq!(buffer[(2, 4)].bg, Color::Reset);
         }
     }
 

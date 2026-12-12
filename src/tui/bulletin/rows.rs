@@ -1,5 +1,5 @@
 //! Local, single-line bulletin projection. Source IDs never come from display text.
-use super::super::LetterView;
+use super::{super::LetterView, search::Terms};
 use crate::session::protocol::{DeliveryRow, DeliveryState, DraftRow, LetterRow};
 use std::{
     borrow::Cow,
@@ -135,15 +135,19 @@ impl<'a> Row<'a> {
         matches!(&self.kind, Kind::Published(mail) if mail.unread)
     }
 
+    pub(super) fn sender(&self) -> &str {
+        match &self.kind {
+            Kind::Published(mail) => &mail.from,
+            _ => "",
+        }
+    }
+
     fn matches(&self, words: &[String]) -> bool {
         if words.is_empty() {
             return true;
         }
         let title = self.title.to_lowercase();
-        let sender = match &self.kind {
-            Kind::Published(mail) => mail.from.to_lowercase(),
-            _ => String::new(),
-        };
+        let sender = self.sender().to_lowercase();
         words
             .iter()
             .all(|word| title.contains(word) || sender.contains(word))
@@ -271,19 +275,18 @@ impl<'a> BoardRows<'a> {
             .any(|row| matches!(row.kind, Kind::Sending { .. }))
     }
 
-    pub(super) fn matching(&self, query: &str) -> Vec<&Row<'a>> {
-        self.matching_in(self.filter, query).collect()
+    pub(super) fn matching(&self, terms: &Terms) -> Vec<&Row<'a>> {
+        self.matching_in(self.filter, terms).collect()
     }
 
-    pub(in crate::tui) fn count(&self, filter: Filter, query: &str) -> usize {
-        self.matching_in(filter, query).count()
+    pub(super) fn count(&self, filter: Filter, query: &str) -> usize {
+        self.matching_in(filter, &Terms::new(query)).count()
     }
 
-    fn matching_in(&self, filter: Filter, query: &str) -> impl Iterator<Item = &Row<'a>> {
-        let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    fn matching_in(&self, filter: Filter, terms: &Terms) -> impl Iterator<Item = &Row<'a>> {
         self.rows
             .iter()
-            .filter(move |row| filter.admits(row) && row.matches(&words))
+            .filter(move |row| filter.admits(row) && row.matches(terms.words()))
     }
 }
 
@@ -337,8 +340,8 @@ mod tests {
         let inactive = BoardRows::local("", &[], &letters, &drafts, &[], "*", filter);
         assert_eq!(inactive.count(filter, ""), 0);
         let scoped = BoardRows::local("me", &[], &letters, &drafts, &[], "*", filter);
-        assert!(scoped.matching("direct").is_empty());
-        assert_eq!(scoped.matching("COPY").len(), 1);
+        assert!(scoped.matching(&Terms::new("direct")).is_empty());
+        assert_eq!(scoped.matching(&Terms::new("COPY")).len(), 1);
         assert_eq!(rows.count(filter, "b COPY"), 1);
         assert_eq!(rows.count(filter, "both"), 0);
     }
@@ -362,10 +365,13 @@ mod tests {
             "*",
             Filter::default(),
         );
-        assert_eq!(rows.matching("émilie DATA")[0].title, "Plot Data");
-        assert!(rows.matching("alicia").is_empty());
-        assert!(rows.matching("hidden").is_empty());
-        assert!(rows.matching("*").is_empty());
+        assert_eq!(
+            rows.matching(&Terms::new("émilie DATA"))[0].title,
+            "Plot Data"
+        );
+        assert!(rows.matching(&Terms::new("alicia")).is_empty());
+        assert!(rows.matching(&Terms::new("hidden")).is_empty());
+        assert!(rows.matching(&Terms::new("*")).is_empty());
         assert_eq!(rows.actor, "Alicia");
         assert!(!rows.sending());
         let fallback = BoardRows::local(
@@ -377,7 +383,7 @@ mod tests {
             "*",
             Filter::default(),
         );
-        assert_eq!(fallback.matching("a").len(), 1);
+        assert_eq!(fallback.matching(&Terms::new("a")).len(), 1);
         assert_eq!(fallback.actor, "b");
     }
 }

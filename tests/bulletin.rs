@@ -571,3 +571,45 @@ fn ignored_modifiers_and_key_releases_do_not_change_the_current_page() {
         assert_eq!(board.handle(press(code), area, &empty), None);
     }
 }
+
+#[test]
+fn matching_title_fragments_keep_the_original_mouse_targets() {
+    let rows = BoardRows::new(
+        &[],
+        &[
+            LetterView {
+                id: "a",
+                title: "一封标题很长很长的信件 · 结果",
+                body: "",
+            },
+            LetterView {
+                id: "b",
+                title: "另一封标题同样很长的信 · 结果",
+                body: "",
+            },
+        ],
+    );
+    let area = Rect::new(0, 0, 20, 9);
+    let mut board = Bulletin::default();
+    keys(&mut board, area, &rows, "/结果");
+    let mut term = Terminal::new(TestBackend::new(20, 9)).unwrap();
+    term.draw(|f| board.render(f, &rows)).unwrap();
+    for y in [3, 4] {
+        assert!(text(&term, y).starts_with("  …"));
+        assert!(text(&term, y).ends_with("结果"));
+        let cell = (2..20)
+            .map(|x| &term.backend().buffer()[(x, y)])
+            .find(|c| c.symbol() == "结")
+            .unwrap();
+        assert!(cell.modifier.contains(ratatui::style::Modifier::UNDERLINED));
+    }
+    assert_eq!(
+        board.handle(click(15, 4), area, &rows),
+        Some(BoardAction::Read("b".into()))
+    );
+    board.return_to_list();
+    assert_eq!(
+        board.handle(press(KeyCode::Char('r')), area, &rows),
+        Some(BoardAction::QuickReply("b".into()))
+    );
+}

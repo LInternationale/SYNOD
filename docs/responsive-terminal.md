@@ -506,3 +506,68 @@ was 100% for saving.rs, 5.47% for letter_editor.rs, 0% for live.rs and 50.17%
 overall. The interactive PTY runs are separate. No change to confirmation
 semantics or the session protocol. This revision supersedes the earlier
 single-interrupt limitation in step 2.
+
+## 7. Making search results legible
+
+### Design v2, reviewed for implementation
+
+The compact board can hide a sender or the end of a long subject while a
+query still matches it. Show how a result matched without inserting extra
+rows. Use the same normalized search terms for filtering and presentation.
+Underline matching parts of the subject and sender, retaining the selection
+background, unread bold type and the two-cell status slot. A long matching
+field should show a window around the first hit with ellipses at the clipped
+edges. Keep the wide address columns aligned. When compact, show a matching
+sender even for a sent letter, and reserve a small name column on narrow
+boards that would otherwise omit the match. Prioritize the subject at
+extremely small widths. Keep the empty-query layout unchanged.
+
+The bulletin still owns the query and visible geometry. Implement the text
+projection locally, operating on visible rows only. Do not change the search
+contract, selector counts, activation targets or session data. Exercise long
+titles, overlapping terms, expanding case mappings, composed characters,
+wide glyphs, sender-only results and selection movement in terminal buffers.
+
+### Independent review
+
+* Byte indices in a lowercased string cannot safely slice the original.
+  Record spans in folded text and project them to whole original graphemes.
+  Count terminal columns for clipping. Merge overlapping hits without
+  rendering any glyph twice. Avoid highlighting placeholder text.
+* A recipient, a status label or an attachment can contain the term without
+  being searchable. Apply emphasis only to actual subject and author data.
+  Keep the right column aligned in the wide view. Allow a compact name for
+  a matching author from 24 columns up. Never reduce the marker or gutter
+  reservations. Test both focused and unfocused lines.
+* Parse terms once when reconciling results. Build highlights only for
+  visible rows with an active query. Keep the ordinary non-search path and
+  use the existing glyph iterator. Tests should assert the visible symbols,
+  styles and activation IDs rather than rely on snapshots of full ANSI output.
+
+Approved with these constraints. This is a presentation refinement to the
+board, with no additional reads, data fields or runtime dependencies.
+
+### Implementation review
+
+| Requirement | Implementation and evidence |
+| --- | --- |
+| Consistent matches | `search::Terms` supplies the same lowercase words to the row predicate and the renderer. Row tests cover matches across both fields and exclude recipients. |
+| Legibility on small screens | `view/hits.rs` maps folded byte ranges to complete graphemes, clips by display width and preserves styles. Tests include overlapping terms, expanding case mappings, combining marks, emoji and widths from zero to a full title. |
+| Stable geometry | `view.rs` uses the existing row area, marker and gutter. Buffer tests check author priority and selection at 23, 24, 30, 48 and 80 columns. `tests/bulletin.rs` clicks a clipped hit and checks that quick reply still targets the same letter. |
+
+All 98 tests including seven documentation tests passed. Release build,
+formatting and diff checks passed. Clippy completed with 16 existing warnings.
+Nightly branch coverage was 50.73% across the workspace and 95.83–100%
+across the bulletin files. The default suite does not drive the live terminal.
+Eleven separately instrumented PTY processes covered 15.02% of `live.rs`,
+32.03% of `letter_editor.rs` and 91.67% of `compose/saving.rs` in isolation.
+These measurements are independent of the workspace totals.
+
+The final read-only HTTPS trials displayed underlined results on both starts.
+Cold and warm synchronization took 6.581 s and 4.015 s respectively, with
+two network Git commands each. Warm first paint took 57 ms, opening a local
+letter 4 ms and returning 2 ms. A save during startup showed pending status
+in 19 ms and accepted the next character in 2 ms. The local receipt took
+6.909 s. These timings are samples, not latency guarantees. The remote heads
+were identical before and after the runs. All write tests used local bare
+repositories or intercepted outgoing pushes. No material design deviations.

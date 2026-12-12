@@ -8,6 +8,18 @@ use ratatui::{
     text::{Line, Span},
 };
 
+pub(super) struct Terms(Vec<String>);
+
+impl Terms {
+    pub(super) fn new(query: &str) -> Self {
+        Self(query.split_whitespace().map(str::to_lowercase).collect())
+    }
+
+    pub(super) fn words(&self) -> &[String] {
+        &self.0
+    }
+}
+
 pub(super) struct Input {
     text: String,
     caret: usize,

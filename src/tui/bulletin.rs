@@ -80,6 +80,7 @@ impl Default for Focus {
 }
 
 struct Results<'s, 'a> {
+    terms: search::Terms,
     items: Vec<&'s Row<'a>>,
     views: Vec<LetterView<'s>>,
     selected: Option<usize>,
@@ -179,7 +180,8 @@ impl Bulletin {
     }
 
     fn reconcile<'s, 'a>(&mut self, rows: &'s BoardRows<'a>, area: Rect) -> Results<'s, 'a> {
-        let items = rows.matching(self.query());
+        let terms = search::Terms::new(self.query());
+        let items = rows.matching(&terms);
         let views: Vec<_> = items.iter().map(|row| row.view()).collect();
         self.screen.refresh(&views);
         let selected = self.screen.position(&views);
@@ -192,6 +194,7 @@ impl Bulletin {
             &mut self.first_button,
         );
         let results = Results {
+            terms,
             items,
             views,
             selected,
