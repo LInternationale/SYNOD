@@ -20,6 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod pending;
+pub(crate) use pending::PendingReply;
+
 fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> io::Result<()> {
     let mut output = std::io::BufWriter::new(stream);
     serde_json::to_writer(&mut output, value)?;
@@ -90,10 +93,14 @@ impl Client {
     }
     pub fn request(&mut self, request: Request) -> io::Result<Reply> {
         write(self.0.get_mut(), &request)?;
-        match read(&mut self.0)? {
-            Reply::Failure(message) => Err(io::Error::other(message)),
-            reply => Ok(reply),
-        }
+        checked(read(&mut self.0)?)
+    }
+}
+
+fn checked(reply: Reply) -> io::Result<Reply> {
+    match reply {
+        Reply::Failure(message) => Err(io::Error::other(message)),
+        reply => Ok(reply),
     }
 }
 

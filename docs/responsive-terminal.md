@@ -69,3 +69,75 @@ Formatting, diff checks and all 45 offline tests including docs passed. Nightly
 branch coverage measured 100% in the discovery module, 70% in drafts.rs,
 44.79% in host.rs and 40.73% overall. Existing save and session paths still
 have untested branches. No deviation from the revised discovery design.
+
+## 2. Keeping the composer editable
+
+### Design v2, reviewed for implementation
+
+Keep the v9 session request and its original acknowledgment point. F1 freezes
+the current editor contents and submits one Background(Draft) on a dedicated
+human connection to the same local host. The host continues to own the writer,
+durability, retries, Git and the post-commit push. The TUI polls for the reply
+between input events. It uses the normal status connection for feedback and
+queue access. No additional client thread or network worker.
+
+The session transport owns a single-use pending reply, including partial JSON
+line reads. The TUI compose module owns the current draft, last acknowledged
+snapshot, pending save and at most one later explicit F1 snapshot. Keep editing,
+scrolling and using pickers while waiting. Coalesce repeated F1 presses to the
+last requested contents. Apply only the assigned reference and cloud coordinates
+to newer edits and to the next requested snapshot. Keep the acknowledged
+contents separately for the existing discard check.
+
+While waiting, Escape from the form requests a return after acknowledgment.
+F2 requests the usual confirmation screen after acknowledgment. Explain that
+waiting state and allow further input to resume editing. Never send without
+the existing confirmation. Reserve one feedback line while needed and keep the
+status footer available. No local success before a receipt or cloud success
+before remote confirmation.
+
+Exercise fragmented replies, end of stream, session failures, immediate and
+late success, multiple edits, attachment and recipient changes, deferred
+navigation, and unchanged exit. Verify actual PTY typing before the writer is
+released and inspect the persisted draft afterward.
+
+### Independent review
+
+* A shared socket can mix a late receipt with a later request. Consume the
+  dedicated client for one pending reply. Set nonblocking mode on its socket
+  for reading, accumulate bytes until LF and reject truncated frames. Closing
+  the terminal drops this reader. The session still owns accepted work.
+* A receipt can arrive during a picker or after further typing. Use the returned
+  contents as the saved baseline only. Rebind identity metadata before comparing
+  or submitting a subsequent snapshot. Discard redundant requests that match
+  this new baseline. A transport failure leaves the previous baseline and
+  current edits intact, cancels dependent actions and prompts an explicit retry.
+* A second F1 in the editor is still in memory until submitted. Say when it is
+  waiting. Distinguish a local editing copy with a sync error from a local Git
+  commit and a fully confirmed save. Leave the synchronized status to the host.
+* A deferred leave must still run the dirty check. Defer opening the confirmation
+  screen only, never its affirmative action. Subsequent intentional keyboard or
+  mouse input cancels either deferred action. Timers and resize do not. Test
+  cancellation as well as the default path. Escape from body editing retains
+  its existing meaning.
+
+This review accepts the single pending operation and one queued snapshot.
+The ordinary synchronous session caller and queued letter delivery are unchanged.
+
+### Implementation review
+
+| Requirement | Implementation and evidence |
+| --- | --- |
+| Responsive save | `transport/pending.rs` uses a separate socket and retains incomplete replies. Paired sockets test individual bytes, disconnection, malformed frames and server errors. |
+| Preserve later edits | `compose/saving.rs` tracks the baseline and coalesces follow-up saves. Unit tests change the body, add and remove an attachment, and change the recipient during a save. They cover local-only, committed, confirmed and failed outcomes. |
+| Safe navigation | `letter_editor.rs` handles input while polling. `live.rs` retains the discard and send prompts. Two isolated PTY runs held a Git fetch, typed and saved three versions, then deferred return or opened and cancelled confirmation. Both produced one draft with the last requested content and no send. |
+| Live timing | During a cold HTTPS refresh F1 showed pending feedback in 19 ms. A subsequent Chinese character appeared in 2 ms. The local receipt arrived in 8.245 s. The stored title excluded the later character, the editor retained it, and leaving raised the discard prompt. The harness intercepted the remote push. |
+
+The wait for remote checks and the writer still affects the time to the actual
+local commit. Only the current in-flight save has been submitted to the host.
+Quitting the process before a later queued snapshot is submitted can lose it.
+The implementation matches the reviewed lifecycle. All 52 offline tests
+including docs passed, along with formatting and diff checks. Nightly measured
+100% branch coverage for the pending reader, compose and save state modules,
+59.30% for transport.rs, 5.56% for letter_editor.rs, 0% for live.rs and 41.27%
+overall. The separate terminal exercises are outside that coverage run.

@@ -487,7 +487,7 @@ fn app(t: &mut Term, file: &Path) -> io::Result<()> {
                     if let Reply::Draft(d) =
                         client.request(Request::OpenDraft(row.reference.clone()))?
                     {
-                        compose(t, &mut client, color, d, &published)?;
+                        compose(t, &mut client, &roots.state, color, d, &published)?;
                     }
                 } else {
                     match client.request(Request::ReadQueued(id)) {
@@ -507,12 +507,20 @@ fn app(t: &mut Term, file: &Path) -> io::Result<()> {
                 board.return_to_list();
             }
             BoardAction::Filter => filter_page(t, color, &mut filter)?,
-            BoardAction::Compose => compose(t, &mut client, color, Draft::default(), &published)?,
+            BoardAction::Compose => compose(
+                t,
+                &mut client,
+                &roots.state,
+                color,
+                Draft::default(),
+                &published,
+            )?,
             BoardAction::QuickReply(id) => {
                 if let Some(letter) = published.iter().find(|l| l.id == id) {
                     compose(
                         t,
                         &mut client,
+                        &roots.state,
                         color,
                         Draft::reply_to(
                             &letter.id,
@@ -526,7 +534,9 @@ fn app(t: &mut Term, file: &Path) -> io::Result<()> {
             }
             BoardAction::OpenDraft(reference) => {
                 match client.request(Request::OpenDraft(reference.into())) {
-                    Ok(Reply::Draft(d)) => compose(t, &mut client, color, d, &published)?,
+                    Ok(Reply::Draft(d)) => {
+                        compose(t, &mut client, &roots.state, color, d, &published)?
+                    }
                     Err(e) => notice(t, color, &e.to_string())?,
                     _ => return Err(io::Error::other("Missing local draft")),
                 }
@@ -734,8 +744,9 @@ fn create_team_wizard(t: &mut Term, client: &mut Client, color: ThemeColor) -> i
 fn compose(
     t: &mut Term,
     client: &mut Client,
+    state: &Path,
     c: ThemeColor,
-    mut saved: Draft,
+    saved: Draft,
     board: &[LetterRow],
 ) -> io::Result<()> {
     let Reply::Team(Some(profile)) = client.request(Request::Profile)? else {
@@ -746,15 +757,20 @@ fn compose(
         .iter()
         .map(|l| (l.id.as_str(), l.title.as_str()))
         .collect();
-    let mut editing = saved.clone();
+    use super::compose::saving::{AfterSave, Composer};
+    let mut composer = Composer::open(state, saved);
     let mut form = super::letter_editor::LetterEditor::default();
-    let mut msg = String::new();
     loop {
-        let action = form.interact(t, c, &mut editing, &roster, board, &msg)?;
-        msg.clear();
+        let action = form.interact(t, c, &mut composer, &roster, board)?;
+        match action {
+            Action::Back if composer.defer(AfterSave::Leave) => continue,
+            Action::Button(6) if composer.defer(AfterSave::ConfirmSend) => continue,
+            _ => {}
+        }
+        let editing = &mut composer.letter.current;
         match action {
             Action::Back => {
-                if editing == saved
+                if composer.clean()
                     || matches!(
                         Form::new("是否丢弃更改", vec![], &["继续编辑", "丢弃更改"])
                             .interact(t, c, "")?,
@@ -794,58 +810,42 @@ fn compose(
             Action::Button(4) => match super::native_file::select() {
                 Ok(Some(a)) => editing.attachments.push(a),
                 Ok(None) => {}
-                Err(e) => msg = e.to_string(),
+                Err(e) => composer.error(e),
             },
-            Action::Button(button) => {
-                let send = button == 6;
-                if send
-                    && !matches!(
-                        {
-                            let summary = format!(
-                                "标题  {}\n收件  {}\n抄送  {}\n引用  {}\n子任务  {}\n附件  {}\n\n{}",
-                                editing.title,
-                                super::letter_editor::names(std::iter::once(&editing.to), &roster),
-                                super::letter_editor::names(editing.cc.split(','), &roster),
-                                super::letter_editor::names(editing.references.iter(), &letters),
-                                super::letter_editor::names(editing.dependencies.iter(), &letters),
-                                editing
-                                    .attachments
-                                    .iter()
-                                    .map(|a| a.filename.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join("、"),
-                                editing.body
-                            );
-                            let mut confirm = Form::new("确认寄信", vec![], &["寄信"]);
-                            confirm.help = &summary;
-                            confirm.interact(t, c, "")?
-                        },
-                        Action::Button(0)
-                    )
-                {
+            Action::Button(5) => composer.save(),
+            Action::Button(6) => {
+                if !matches!(
+                    {
+                        let summary = format!(
+                            "标题  {}\n收件  {}\n抄送  {}\n引用  {}\n子任务  {}\n附件  {}\n\n{}",
+                            editing.title,
+                            super::letter_editor::names(std::iter::once(&editing.to), &roster),
+                            super::letter_editor::names(editing.cc.split(','), &roster),
+                            super::letter_editor::names(editing.references.iter(), &letters),
+                            super::letter_editor::names(editing.dependencies.iter(), &letters),
+                            editing
+                                .attachments
+                                .iter()
+                                .map(|a| a.filename.as_str())
+                                .collect::<Vec<_>>()
+                                .join("、"),
+                            editing.body
+                        );
+                        let mut confirm = Form::new("确认寄信", vec![], &["寄信"]);
+                        confirm.help = &summary;
+                        confirm.interact(t, c, "")?
+                    },
+                    Action::Button(0)
+                ) {
                     continue;
                 }
-                let request = if send {
-                    Request::EnqueueSend(editing.clone())
-                } else {
-                    Request::Background(BackgroundWrite::Draft(editing.clone()))
-                };
-                match client.request(request) {
-                    Ok(Reply::Queued) if send => return Ok(()),
-                    Ok(Reply::DraftCommitted(d)) => {
-                        editing = d.clone();
-                        saved = d;
-                        msg = "草稿已在本机提交".into();
-                    }
-                    Ok(Reply::Saved(d, pending)) => {
-                        editing = d.clone();
-                        saved = d;
-                        msg = pending.unwrap_or_else(|| "草稿已同步".into());
-                    }
-                    Ok(_) => return Err(io::Error::other("Missing draft acknowledgement")),
-                    Err(e) => msg = e.to_string(),
+                match client.request(Request::EnqueueSend(editing.clone())) {
+                    Ok(Reply::Queued) => return Ok(()),
+                    Ok(_) => return Err(io::Error::other("Missing delivery acknowledgement")),
+                    Err(e) => composer.error(e),
                 }
             }
+            Action::Button(_) => return Err(io::Error::other("Unknown composer action")),
         }
     }
 }

@@ -1,9 +1,10 @@
 //! Compose viewport and insertion-point navigation.
 use super::{
+    compose::saving::{AfterSave, Composer},
     live::{Action, Term},
     preferences::ThemeColor,
 };
-use crate::session::protocol::{Draft, LetterRow};
+use crate::session::protocol::LetterRow;
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
@@ -87,16 +88,22 @@ impl LetterEditor {
         &mut self,
         t: &mut Term,
         color: ThemeColor,
-        d: &mut Draft,
+        composer: &mut Composer<'_>,
         roster: &[(&str, &str)],
         letters: &[LetterRow],
-        message: &str,
     ) -> io::Result<Action> {
         let refs = letters
             .iter()
             .map(|l| (l.id.as_str(), l.title.as_str()))
             .collect::<Vec<_>>();
         loop {
+            match composer.poll() {
+                AfterSave::Leave => return Ok(Action::Back),
+                AfterSave::ConfirmSend => return Ok(Action::Button(6)),
+                AfterSave::Edit => {}
+            }
+            let message = composer.message();
+            let d = &composer.letter.current;
             let save = 7 + d.attachments.len();
             let mut bounds = Vec::new();
             let mut page = 1;
@@ -283,9 +290,20 @@ impl LetterEditor {
                 f.render_widget(Paragraph::new(message), status);
                 f.render_widget(Paragraph::new(tip), hint);
             })?;
+            if composer.busy() && !crossterm::event::poll(std::time::Duration::from_millis(100))? {
+                continue;
+            }
+            let event = t.page_input(self.focus == save + 1, color)?;
+            if (t.footer_has_focus() || resumes_editing(&event))
+                && composer.resume()
+                && matches!(&event, Event::Key(k) if matches!(k.code, KeyCode::Esc | KeyCode::F(2)))
+            {
+                continue;
+            }
+            let d = &mut composer.letter.current;
             let old = self.focus;
             let mut activate = false;
-            match t.page_input(self.focus == save + 1, color)? {
+            match event {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
                     if let Some(i) = super::shortcut(k, 2, false) {
                         return Ok(Action::Button(5 + i));
@@ -423,9 +441,42 @@ impl LetterEditor {
     }
 }
 
+fn resumes_editing(event: &Event) -> bool {
+    match event {
+        Event::Key(key) => key.kind == KeyEventKind::Press,
+        Event::Mouse(mouse) => matches!(
+            mouse.kind,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incidental_events_keep_deferred_navigation() {
+        use crossterm::event::{KeyModifiers, MouseEvent};
+        let pointer = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 4,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert!(!resumes_editing(&pointer(MouseEventKind::Moved)));
+        assert!(!resumes_editing(&Event::Resize(60, 12)));
+        assert!(!resumes_editing(&Event::FocusGained));
+        assert!(resumes_editing(&Event::Key(KeyCode::Enter.into())));
+        assert!(resumes_editing(&pointer(MouseEventKind::ScrollUp)));
+        assert!(resumes_editing(&pointer(MouseEventKind::Down(
+            MouseButton::Left
+        ))));
+    }
+
     #[test]
     fn wrapped_caret_respects_wide_characters_and_empty_lines() {
         let text = "ab中\n\n末";

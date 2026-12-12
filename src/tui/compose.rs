@@ -1,5 +1,8 @@
 //! Draft editor lifecycle shared by keyboard and mouse actions.
 
+#[cfg(unix)]
+pub(super) mod saving;
+
 /// The original and current editable letter data.
 pub struct Editor<T> {
     pub current: T,
