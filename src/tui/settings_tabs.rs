@@ -12,7 +12,7 @@ use ratatui::{
     style::{Modifier, Style},
     widgets::Paragraph,
 };
-use std::{io, path::Path};
+use std::io;
 
 const NAMES: [&str; 4] = ["成员", "远端", "工作区", "风格"];
 pub(super) fn tabs(
@@ -42,7 +42,7 @@ pub(super) fn run(
     t: &mut Term,
     client: &mut Client,
     color: &mut ThemeColor,
-    root: &Path,
+    roots: &crate::session::bootstrap::Roots,
 ) -> io::Result<()> {
     let Reply::Team(Some(p)) = client.request(Request::Profile)? else {
         return Ok(());
@@ -69,7 +69,7 @@ pub(super) fn run(
         .join(" · ");
     loop {
         if tab == 2 {
-            match workspace(t, client, *color, root, true)? {
+            match workspace(t, client, *color, roots, true)? {
                 Some(next) => {
                     tab = next;
                     focus = 0;

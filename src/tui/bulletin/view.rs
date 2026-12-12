@@ -57,15 +57,8 @@ impl Layout {
             height: u16::from(area.height >= 2),
             ..area
         };
-        let visible = usize::from(bar.width / 12).clamp(1, BUTTONS.len());
-        let current = focused.unwrap_or_default();
-        *first_button = (*first_button)
-            .min(current)
-            .min(BUTTONS.len() - visible)
-            .max((current + 1).saturating_sub(visible));
         let mut buttons = [Rect::default(); BUTTONS.len()];
-        buttons[*first_button..*first_button + visible]
-            .copy_from_slice(&tui::action_cells(bar, visible));
+        tui::action_window(bar, focused, first_button, &mut buttons);
         Self {
             page,
             field,

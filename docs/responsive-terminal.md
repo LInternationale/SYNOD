@@ -749,3 +749,118 @@ The test intercepted the outgoing push, checked the exact text stored locally
 and confirmed the later edit was still present. Remote branches were unchanged.
 The reader follows v3. Further edits require their own explicit submission
 and leaving discards unsubmitted checkbox choices.
+
+## 10. Responsive workspace requests
+
+### Design v1, pending review
+
+The workspace still performs network-backed calls on its input loop. A PTY
+with a held startup fetch showed zero output after Save, Submit and Get updates
+followed by Tab. Holding the writer for about one second gave first feedback
+after 1.782 s, 1.657 s and 1.588 s respectively. Keep the tree navigable,
+make progress and its target visible immediately, and keep updates and shared
+publication subject to the existing confirmation rules.
+
+The TUI owns one outstanding workspace operation per page. A private module
+maps a request to a typed step, its original tagged space and one dedicated
+session ticket. Keep using the shared host and writer. Save uses the existing
+background route with its local receipt. Submit, save and submit, preview,
+apply and defer use the ordinary route with the original reply boundary.
+Never declare publication before remote confirmation. Preserve the current
+terminal handoff for a user-selected merge tool.
+
+Use the already configured state and work roots, including from preferences.
+The workspace loop owns the tree, focus, keyboard and mouse, queue and dialogs.
+Poll the single-use reply between inputs. Keep the tree snapshot while waiting
+and refresh the listing after a result. Allow navigation and queue access
+but prevent overlapping commands and mode changes. Display feedback with
+the original workspace even if the user moved. Name the target in follow-up
+prompts. Save and Submit still reads the working directory when the writer
+prepares the operation. Do not invent a new file snapshot or sync mode.
+
+Test all request and reply pairs with a controllable session, plus transport
+errors, changed focus, cancellation and short screens. Use an isolated PTY
+to hold a startup fetch, submit and preview changes, inspect the queue,
+switch selections and verify the exact target on disk and in Git. Exercise
+the existing workspace merge, recovery and stale-plan tests.
+
+### Independent review and revision v2
+
+* Do not derive a follow-up request from the new cursor. Move the original
+  space together with the receipt into each review. Submit a confirmed
+  follow-up on that same target. Reject an unexpected reply and keep the
+  workspace open on error. The merge tool alone needs exclusive use of the
+  terminal. Preserve the existing foreground handoff and conflict loop.
+* While the session owns a write, Escape or the first interrupt requests
+  navigation after the receipt. A second interrupt can force exit. Other
+  deliberate input resumes browsing. Do not silently resolve a conflict.
+  On a dirty response, a deferred exit is cancellation of the optional
+  save-and-submit. An unapproved preview can be abandoned immediately. It
+  may finish refreshing the cache, but the terminal must never apply it.
+* Polling and refreshing are separate. Do not rescan the tree every time
+  the short receipt timer fires. Keep movement and queue access working.
+  Identify the operation and space in the feedback line and dim unavailable
+  actions. Prevent new writes and mode changes until the receipt.
+* The existing static help area can clip file names in a long preview.
+  Give the preview a dedicated scrollable view in the workspace module.
+  Show the original target, counts, all candidate paths and visible conflict
+  markers. Use the same bounds for buttons and their mouse targets. Default
+  to cancel. Suppress Apply entirely when any conflict exists and pass only
+  the intact, confirmed preview to the existing stale-plan check. Do not
+  derive file paths from rendered text. Test narrow and wrapped paths,
+  scrolling, keyboard and pointer decisions and blocked activation.
+
+Approved through v2. The application of changes and publication still wait
+for authoritative session replies. The new UI does not change the wire format,
+the personal branch, the team branch, or the Git adapter.
+
+### Navigation review, revision v3
+
+The workspace toolbar still squeezes all four labels into the available
+width and the tree lacks a fast way to navigate large listings. Use the
+bulletin's existing moving twelve-column action window in both places.
+Move only this geometry into the shared TUI helpers. Keep the original
+action indices, including the one-action preference page. Add tree paging,
+Home and End and wheel motion within the tree, keeping the cursor on a
+real item. Keep progress visible during movement. Fit whole hints to the
+space left by the shared footer.
+
+Independent review found two risks. Deriving identifiers from the visible
+order could open a directory instead of submitting, and skipping hidden
+rectangles could strand keyboard focus. Keep the original array of target
+rectangles, leave hidden ones empty, and move horizontally by the logical
+control number. Check existing bulletin tests unchanged. Restrict tree
+movement to the list, including a zero-height page and an empty listing.
+Approved for the workspace and the shared geometry only.
+
+### Implementation review
+
+| Requirement | Implementation and evidence |
+| --- | --- |
+| Keep browsing while the writer is busy | `workspace::Workspace` polls a single `PendingReply` between inputs. The live page retains its tree and the original target. With a held startup fetch, separate PTY runs displayed Save, Submit and Get updates in 3, 11 and 5 ms. Queue access, selection and paging worked before release. Repeated activation produced no second write. |
+| Preserve confirmation boundaries | The workspace state machine tests check the serialized requests, local and remote replies, deferred navigation, unexpected replies and transport failures. The isolated Git fixture confirmed that moving to a different directory before answering Save and Submit still published only the first one. |
+| Review before applying | `workspace::preview` hands the original plan to Apply only after an affirmative decision. Tests cover pointer and keyboard input, wrapping and short layouts. PTY runs with 25 changed paths covered cancellation, application, a conflicting local edit and a second edit after preview. Both edits survived. |
+| Keep controls aligned | `tui::action_window` supplies rectangles to the bulletin and workspace. Tests check logical indices and hidden controls. A 28-column PTY used keyboard navigation and then clicked F4. Preferences changed the selected directory's mode while startup was still in progress. |
+
+The workspace suite passed 125 tests including seven documentation tests.
+Formatting, diff checks and the release build passed. Clippy completed with
+15 existing warnings. Nightly branch coverage was 92.59% in `workspace.rs`,
+97.83% in `workspace/preview.rs`, 95.45% in `tui/mod.rs`, 96.36% in
+`bulletin/view.rs` and 56.77% overall. The ordinary suite covers neither
+`live.rs` nor `settings_tabs.rs` directly. Thirty separately instrumented
+PTY processes covered 51.19% and 23.33% of those two files respectively.
+
+Against a live HTTPS team, the workspace preview receipt took 7.435 s.
+Opening the queue, returning and moving to the last entry took 1–2 ms each.
+A second run left the pending preview in 2 ms and started a bulletin search.
+Final cold and warm sync samples took 4.982 s and 3.805 s with two remote
+commands each. Warm paint took 57 ms and opening a cached letter took 3 ms.
+F1 showed pending feedback in 26 ms. A later edit appeared in 2 ms and stayed
+out of the requested save. The local commit receipt took 6.992 s. The live
+harness intercepted pushes and compared all remote heads before and after.
+Network timings depend on the team and connection. All writes and conflict
+tests used disposable local repositories.
+
+The implementation follows v3. The interactive merge tool still owns the
+terminal during manual resolution. That external tool was not launched in
+these checks. The protocol, public API and Git formats are unchanged.

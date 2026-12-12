@@ -242,6 +242,8 @@ fn checkbox<'a>(
 mod letter_editor;
 #[cfg(unix)]
 mod reader;
+#[cfg(unix)]
+mod workspace;
 
 fn shortcut(key: crossterm::event::KeyEvent, count: usize, _editing: bool) -> Option<usize> {
     let KeyCode::F(n) = key.code else { return None };
@@ -266,6 +268,27 @@ fn action_cells(area: ratatui::layout::Rect, count: usize) -> Vec<ratatui::layou
         })
         .collect()
 }
+
+/// Keep the shortcut number of every button when only a few fit.
+fn action_window(
+    area: ratatui::layout::Rect,
+    focused: Option<usize>,
+    first: &mut usize,
+    buttons: &mut [ratatui::layout::Rect],
+) {
+    let Some(last) = buttons.len().checked_sub(1) else {
+        return;
+    };
+    let visible = usize::from(area.width / 12).clamp(1, buttons.len());
+    let current = focused.unwrap_or_default().min(last);
+    *first = (*first)
+        .min(current)
+        .min(buttons.len() - visible)
+        .max((current + 1).saturating_sub(visible));
+    buttons.fill(ratatui::layout::Rect::default());
+    buttons[*first..*first + visible].copy_from_slice(&action_cells(area, visible));
+}
+
 #[cfg(unix)]
 mod settings_tabs;
 
@@ -300,6 +323,43 @@ fn scroll_gutter(
 mod scroll_tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+    #[test]
+    fn a_shifted_toolbar_keeps_shortcut_ids_and_clears_hidden_cells() {
+        use ratatui::layout::Rect;
+        let bar = Rect::new(1, 9, 28, 1);
+        let mut cells = [Rect::default(); 4];
+        let mut first = 0;
+        action_window(bar, None, &mut first, &mut cells);
+        assert_eq!(cells[0], Rect::new(1, 9, 12, 1));
+        action_window(bar, Some(3), &mut first, &mut cells);
+        assert_eq!(first, 2);
+        assert!(cells[0].is_empty());
+        assert!(cells[1].is_empty());
+        assert_eq!(cells[2], Rect::new(1, 9, 12, 1));
+        assert_eq!(cells[3], Rect::new(13, 9, 12, 1));
+        action_window(bar, Some(1), &mut first, &mut cells);
+        assert_eq!(first, 1);
+        action_window(bar, None, &mut first, &mut []);
+        let mut single = [Rect::default()];
+        action_window(bar, Some(1), &mut first, &mut single);
+        assert_eq!(single[0], Rect::new(1, 9, 12, 1));
+    }
+
+    #[test]
+    fn arrow_navigation_prefers_a_control_directly_below_the_current_one() {
+        use ratatui::layout::Rect;
+        assert_eq!(focus_step(KeyCode::Down, 0, 0, &[]), None);
+        let controls = [
+            (0, Rect::new(0, 0, 12, 1)),
+            (1, Rect::new(13, 1, 12, 1)),
+            (2, Rect::new(0, 2, 12, 1)),
+        ];
+        assert_eq!(
+            focus_step(KeyCode::Down, 0, controls.len(), &controls),
+            Some(2)
+        );
+    }
+
     #[test]
     fn thumb_reaches_both_ends_and_disappears_when_content_fits() {
         let mut terminal = Terminal::new(TestBackend::new(8, 5)).unwrap();

@@ -548,10 +548,10 @@ fn app(t: &mut Term, file: &Path) -> io::Result<()> {
                 }
             }
             BoardAction::Preferences => {
-                super::settings_tabs::run(t, &mut client, &mut color, &roots.work)?
+                super::settings_tabs::run(t, &mut client, &mut color, &roots)?
             }
             BoardAction::Workspace => {
-                workspace(t, &mut client, color, &roots.work, false)?;
+                workspace(t, &mut client, color, &roots, false)?;
             }
         }
         paste = BoardPaste::enable()?;
@@ -888,13 +888,16 @@ pub(super) fn workspace(
     t: &mut Term,
     client: &mut Client,
     color: ThemeColor,
-    root: &Path,
+    roots: &bootstrap::Roots,
     tags_only: bool,
 ) -> io::Result<Option<usize>> {
+    use super::workspace::{Operation, Outcome, Workspace};
     use crate::adapters::git::workspace_sync::Mode;
+    let root = &roots.work;
     let mut focus = if tags_only { 2usize } else { 0 };
     let mut selected = String::new();
-    let mut status = String::new();
+    let mut work: Workspace = Workspace::new(&roots.state);
+    let mut first_button = 0;
     let mut refresh = true;
     let mut names = Vec::new();
     let mut tree_labels = Vec::new();
@@ -906,6 +909,24 @@ pub(super) fn workspace(
         vec!["打开目录", "保存工作", "提交工作", "获取更新"]
     };
     loop {
+        if t.footer_has_focus() {
+            work.resume();
+        }
+        match work.poll() {
+            Outcome::Stay => {}
+            Outcome::Refresh => refresh = true,
+            Outcome::Leave => {
+                t.footer_focus = false;
+                return Ok(None);
+            }
+            Outcome::Quit => return Err(io::ErrorKind::Interrupted.into()),
+            Outcome::Ask(space, question) => {
+                t.footer_focus = false;
+                review_workspace(t, client, color, &mut work, space, question)?;
+                refresh = !work.busy();
+                continue;
+            }
+        }
         if refresh {
             if let Reply::Files(files) = client.request(Request::Workspace)? {
                 names = files;
@@ -935,7 +956,9 @@ pub(super) fn workspace(
         let mut bounds = Vec::new();
         let mut rows = Vec::new();
         let mut tab_hits = Vec::new();
-        t.draw(|f| {
+        let mut tree_area = Rect::default();
+        let status = work.feedback();
+        t.draw_with_hint(|f, hint_width| {
             let block = super::page(if tags_only { "偏好" } else { "工作区" }, color);
             let inner = block.inner(f.area());
             f.render_widget(block, f.area());
@@ -951,9 +974,9 @@ pub(super) fn workspace(
             } else {
                 inner
             };
-            let [tree, feedback, bar, footer] = Layout::vertical([
+            let [tree, feedback, bar, mut footer] = Layout::vertical([
                 Constraint::Min(0),
-                Constraint::Length(u16::from(!status.is_empty())),
+                Constraint::Length(u16::from(!tags_only || !status.is_empty())),
                 Constraint::Length(super::action_height(inner.width, labels.len())),
                 Constraint::Length(1),
             ])
@@ -962,6 +985,7 @@ pub(super) fn workspace(
             let content = border.inner(tree);
             f.render_widget(border, tree);
             let tree = content;
+            tree_area = tree;
             bounds.push((0, tree));
             let count = usize::from(tree.height);
             for (n, name) in names
@@ -1008,41 +1032,80 @@ pub(super) fn workspace(
                 );
                 rows.push((n, rect));
             }
-            for (i, (label, rect)) in labels
-                .iter()
-                .zip(super::action_cells(bar, labels.len()).iter())
-                .enumerate()
-            {
+            let mut buttons = vec![Rect::default(); labels.len()];
+            super::action_window(bar, focus.checked_sub(1), &mut first_button, &mut buttons);
+            for (i, (label, rect)) in labels.iter().zip(buttons).enumerate() {
+                if rect.is_empty() {
+                    continue;
+                }
+                let mut style = if focus == i + 1 {
+                    color.highlight()
+                } else {
+                    ratatui::style::Style::default()
+                };
+                if work.busy() {
+                    style = style.add_modifier(ratatui::style::Modifier::DIM);
+                }
                 let w = Paragraph::new(format!("F{} {label}", i + 1)).centered();
-                f.render_widget(
-                    if focus == i + 1 {
-                        w.style(color.highlight())
-                    } else {
-                        w
-                    },
-                    *rect,
-                );
-                bounds.push((i + 1, *rect));
+                f.render_widget(w.style(style), rect);
+                bounds.push((i + 1, rect));
             }
-            let help = if tags_only && focus == 2 {
+            let help = if let Some(hint) = work.hint() {
+                hint
+            } else if tags_only && focus == 2 {
                 "←/→ · 切换分类    ↓ · 配置"
             } else if focus > 0 {
                 "enter · 执行"
             } else if tags_only && (root.join(&selected).is_dir() || tags.contains_key(&selected)) {
                 "space · 切换子工作区状态"
             } else if tags.contains_key(&selected) {
-                "space · 切换同步模式"
+                "space · 切换同步模式    PgUp/PgDn · 翻页"
             } else {
-                ""
+                "↑↓ · 浏览    PgUp/PgDn · 翻页"
             };
-            f.render_widget(Paragraph::new(status.as_str()), feedback);
-            f.render_widget(Paragraph::new(help), footer);
+            footer.width = footer.width.min(hint_width);
+            f.render_widget(
+                Paragraph::new(status.as_ref())
+                    .style(ratatui::style::Style::default().fg(color.rgb())),
+                feedback,
+            );
+            f.render_widget(
+                Paragraph::new(super::workspace::fit_hint(help, footer.width)),
+                footer,
+            );
         })?;
-        if !event::poll(std::time::Duration::from_secs(2))? {
-            refresh = true;
+        let interval = if work.busy() {
+            std::time::Duration::from_millis(100)
+        } else {
+            std::time::Duration::from_secs(2)
+        };
+        if !event::poll(interval)? {
+            refresh = !work.busy();
             continue;
         }
-        let toggle = match t.page_input(focus == labels.len(), color)? {
+        let event = match t.page_input(focus == labels.len(), color) {
+            Ok(event) => event,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && work.defer_quit() => {
+                t.footer_focus = false;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(next) =
+            super::workspace::move_in_tree(&event, tree_area, focus == 0, names.len(), index)
+        {
+            work.resume();
+            work.message("");
+            selected.clone_from(&names[next]);
+            focus = 0;
+            continue;
+        }
+        if matches!(event, Event::Key(k) if k.kind == KeyEventKind::Press && k.code != KeyCode::Esc)
+            || matches!(event, Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left))
+        {
+            work.resume();
+        }
+        let toggle = match event {
             Event::Key(k) if k.kind == KeyEventKind::Press => match k.code {
                 _ if let Some(i) = super::shortcut(k, labels.len(), false) => {
                     focus = i + 1;
@@ -1050,6 +1113,14 @@ pub(super) fn workspace(
                 }
                 KeyCode::Left if tags_only && focus == 2 => return Ok(Some(1)),
                 KeyCode::Right if tags_only && focus == 2 => return Ok(Some(3)),
+                KeyCode::Left | KeyCode::Right if !tags_only && focus > 0 => {
+                    focus = if k.code == KeyCode::Left {
+                        focus.saturating_sub(1).max(1)
+                    } else {
+                        (focus + 1).min(labels.len())
+                    };
+                    continue;
+                }
                 KeyCode::Down | KeyCode::Enter if tags_only && focus == 2 => {
                     focus = 0;
                     continue;
@@ -1058,14 +1129,15 @@ pub(super) fn workspace(
                     focus = 2;
                     continue;
                 }
+                KeyCode::Esc if !work.escape() => continue,
                 KeyCode::Esc => return Ok(None),
                 KeyCode::Up if focus == 0 && index > 0 => {
-                    status.clear();
+                    work.message("");
                     selected = names[index - 1].clone();
                     continue;
                 }
                 KeyCode::Down if focus == 0 && index + 1 < names.len() => {
-                    status.clear();
+                    work.message("");
                     selected = names[index + 1].clone();
                     continue;
                 }
@@ -1105,6 +1177,9 @@ pub(super) fn workspace(
             }
             _ => continue,
         };
+        if work.busy() {
+            continue;
+        }
         refresh = true;
         if toggle {
             let request = if tags_only {
@@ -1131,14 +1206,16 @@ pub(super) fn workspace(
                     }),
                 }
             } else {
-                status = "请选择已标记的子工作区".into();
+                work.message("请选择已标记的子工作区");
                 continue;
             };
-            status = client
-                .request(request)
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default();
+            work.message(
+                client
+                    .request(request)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default(),
+            );
             continue;
         }
         if focus == 1 {
@@ -1148,143 +1225,109 @@ pub(super) fn workspace(
                 "xdg-open"
             };
             match std::process::Command::new(utility).arg(root).output() {
-                Ok(out) if out.status.success() => status.clear(),
-                Ok(out) => status = String::from_utf8_lossy(&out.stderr).into_owned(),
-                Err(e) => status = e.to_string(),
+                Ok(out) if out.status.success() => work.message(""),
+                Ok(out) => work.message(String::from_utf8_lossy(&out.stderr)),
+                Err(e) => work.message(e.to_string()),
             }
             continue;
         }
-        let space = &selected;
-        if !tags.contains_key(space) {
-            status = "请先选中一个子工作区目录".into();
+        if !tags.contains_key(&selected) {
+            work.message("请先选中一个子工作区目录");
             continue;
         }
-        if focus == 4 {
-            let response = client.request(Request::SpaceSync {
-                space: space.clone(),
-                action: SyncAction::RefreshPreview,
-            });
-            let plan = match response {
-                Ok(Reply::SpaceSync(p)) => p,
-                Err(e) => {
-                    status = e.to_string();
-                    continue;
-                }
-                _ => return Err(io::Error::other("Missing workspace preview")),
-            };
-            if plan.paths.is_empty() {
-                status = "已是最新版本".into();
-                continue;
-            }
-            if !plan.conflicts.is_empty() {
-                notice(
-                    t,
-                    color,
-                    &format!("以下文件两边都有修改：\n{}", plan.conflicts.join("\n")),
-                )?;
-                continue;
-            }
-            let mut form = Form::new("获取更新", vec![], &["取消", "应用更新"]);
-            let paths = plan.paths.join("\n");
-            form.help = &paths;
-            if let Action::Button(1) = form.interact(t, color, "")? {
-                status = match client.request(Request::SpaceSync {
-                    space: space.clone(),
-                    action: SyncAction::Apply(plan),
-                }) {
-                    Ok(_) => "已应用更新".into(),
-                    Err(e) => e.to_string(),
-                };
-            }
-            continue;
-        }
-        let mut action = if focus == 2 {
-            WorkAction::Save
-        } else {
-            WorkAction::Submit
+        let operation = match focus {
+            2 => Operation::Save,
+            3 => Operation::Submit,
+            4 => Operation::Preview,
+            _ => continue,
         };
-        loop {
+        work.start(selected.clone(), operation);
+        refresh = false;
+    }
+}
+
+fn review_workspace(
+    t: &mut Term,
+    client: &mut Client,
+    color: ThemeColor,
+    work: &mut super::workspace::Workspace<'_>,
+    space: String,
+    question: super::workspace::Question,
+) -> io::Result<()> {
+    use super::workspace::{Operation, Question};
+    use std::ops::ControlFlow;
+    let target = space.replace(char::is_control, " ");
+    match question {
+        Question::SaveBeforeSubmit => {
+            let title = format!("工作区有未保存的修改 · {target}");
+            if matches!(
+                Form::new(&title, vec![], &["取消", "保存并提交"]).interact(t, color, "")?,
+                Action::Button(1)
+            ) {
+                work.start(space, Operation::SaveAndSubmit);
+            } else {
+                work.message(format!("已取消本次提交 · {target}"));
+            }
+        }
+        Question::Changes(mut changes) => loop {
+            let active = !t.footer_has_focus();
+            t.draw_with_hint(|f, width| changes.draw(f, color, &target, active, width))?;
+            let event = t.page_input(changes.at_end(), color)?;
+            match changes.handle(event) {
+                ControlFlow::Continue(next) => changes = next,
+                ControlFlow::Break(decision) => {
+                    if let Some(plan) = decision {
+                        work.start(space, Operation::Apply(plan));
+                    }
+                    break;
+                }
+            }
+        },
+        Question::Conflict => loop {
+            let title = format!("文件存在合并冲突 · {target}");
+            if !matches!(
+                Form::new(&title, vec![], &["推迟提交", "解决冲突"]).interact(t, color, "")?,
+                Action::Button(1)
+            ) {
+                work.start(space, Operation::Defer);
+                break;
+            }
+            let tty = std::process::Command::new("tty")
+                .stdin(std::process::Stdio::inherit())
+                .output()?;
+            if !tty.status.success() {
+                work.message("无法连接当前终端");
+                break;
+            }
+            let path = String::from_utf8(tty.stdout).map_err(io::Error::other)?;
             let request = Request::WorkspaceAction {
                 space: space.clone(),
-                action: action.clone(),
+                action: WorkAction::ResolveOnTerminal(path.trim().to_owned()),
             };
-            let response = if matches!(action, WorkAction::ResolveOnTerminal(_)) {
-                execute!(
-                    io::stdout(),
-                    DisableMouseCapture,
-                    LeaveAlternateScreen,
-                    crossterm::cursor::Show
-                )?;
-                terminal::disable_raw_mode()?;
-                let response = client.request(request);
-                terminal::enable_raw_mode()?;
-                execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
-                t.clear()?;
-                response
-            } else if matches!(action, WorkAction::Save) {
-                client.request(Request::Background(BackgroundWrite::Workspace(
-                    space.clone(),
-                )))
-            } else {
-                client.request(request)
-            };
+            // The configured merge tool owns this terminal for the entire interaction.
+            execute!(
+                io::stdout(),
+                DisableMouseCapture,
+                LeaveAlternateScreen,
+                crossterm::cursor::Show
+            )?;
+            terminal::disable_raw_mode()?;
+            let response = client.request(request);
+            terminal::enable_raw_mode()?;
+            execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+            t.clear()?;
             match response {
-                Ok(Reply::Committed) => {
-                    status = "已在个人分支提交".into();
-                    break;
+                Ok(Reply::Work(WorkResult::Published)) => {
+                    work.message(format!("已提交到共享工作区 · {target}"))
                 }
-                Ok(Reply::Work(WorkResult::Dirty)) => {
-                    if matches!(
-                        Form::new("工作区有未保存的修改", vec![], &["取消", "保存并提交"])
-                            .interact(t, color, "")?,
-                        Action::Button(1)
-                    ) {
-                        action = WorkAction::SaveAndSubmit
-                    } else {
-                        break;
-                    }
-                }
-                Ok(Reply::Work(WorkResult::Conflict)) => {
-                    action = if matches!(
-                        Form::new("文件存在合并冲突", vec![], &["推迟提交", "解决冲突"])
-                            .interact(t, color, "")?,
-                        Action::Button(1)
-                    ) {
-                        let tty = std::process::Command::new("tty")
-                            .stdin(std::process::Stdio::inherit())
-                            .output()?;
-                        if !tty.status.success() {
-                            status = "无法连接当前终端".into();
-                            break;
-                        }
-                        WorkAction::ResolveOnTerminal(
-                            String::from_utf8(tty.stdout)
-                                .map_err(io::Error::other)?
-                                .trim()
-                                .to_owned(),
-                        )
-                    } else {
-                        WorkAction::Defer
-                    }
-                }
-                Ok(Reply::Work(result)) => {
-                    status = match result {
-                        WorkResult::Saved => "已保存工作",
-                        WorkResult::Published => "已提交到共享工作区",
-                        WorkResult::Deferred => "已取消本次提交",
-                        _ => unreachable!(),
-                    }
-                    .into();
-                    break;
-                }
-                Err(e) => {
-                    status = e.to_string();
-                    break;
-                }
-                _ => return Err(io::Error::other("Missing workspace acknowledgement")),
+                Ok(Reply::Work(WorkResult::Conflict)) => continue,
+                Err(e) => work.message(format!("操作未确认 · {target} · {e}")),
+                _ => return Err(io::Error::other("Missing merge acknowledgement")),
             }
-        }
+            break;
+        },
     }
+    Ok(())
 }
 
 /// Edit the local address scope and unread condition on the current snapshot.
