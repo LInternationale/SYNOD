@@ -1,9 +1,9 @@
 //! Resolve the save base and destination together, before creating the candidate.
 use super::{decode, git};
+use crate::adapters::git::verified::{self, Run};
 use std::{collections::BTreeMap, io, path::Path};
 
 const MAIN: &str = "refs/heads/main";
-const VERIFIED: &str = "refs/synod/verified-main";
 
 struct ObjectId(String);
 
@@ -69,8 +69,6 @@ pub(super) struct Prepared {
     pub draft: Option<String>,
 }
 
-type Run<'a> = dyn FnMut(&[&str]) -> io::Result<Vec<u8>> + 'a;
-
 fn require_commit(run: &mut Run<'_>, id: &ObjectId) -> io::Result<()> {
     if run(&["cat-file", "-t", &id.0])? != b"commit\n" {
         return Err(io::Error::other("Expected a commit for draft preparation"));
@@ -90,15 +88,10 @@ impl Advertised {
     }
 
     fn local_source<'a>(&self, cache: &'a Path) -> Option<&'a str> {
-        if self.draft.is_some() || !cache.is_absolute() || !cache.symlink_metadata().ok()?.is_dir()
-        {
-            return None;
+        match self.draft {
+            Some(_) => None,
+            None => verified::source(cache, &self.main.0),
         }
-        let saved = git(cache, &["rev-parse", "--verify", VERIFIED]).ok()?;
-        if saved.strip_suffix(b"\n")? != self.main.0.as_bytes() {
-            return None;
-        }
-        cache.to_str()
     }
 
     fn materialize(
@@ -107,18 +100,8 @@ impl Advertised {
         cache: Option<&str>,
         run: &mut Run<'_>,
     ) -> io::Result<Prepared> {
-        // A local transport failure or a moving ref is just a cache miss.
         if let (None, Some(source)) = (&self.draft, cache)
-            && run(&[
-                "fetch",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--",
-                source,
-                VERIFIED,
-            ])
-            .is_ok()
-            && require_commit(run, &self.main).is_ok()
+            && verified::transfer(source, &self.main.0, run)
         {
             return Ok(Prepared {
                 main: self.main.0,
@@ -238,7 +221,7 @@ mod tests {
         assert_eq!(
             calls,
             [
-                format!("{} cache {VERIFIED}", FETCH.join(" ")),
+                format!("{} cache {}", FETCH.join(" "), verified::MAIN),
                 format!("cat-file -t {main}"),
             ]
         );

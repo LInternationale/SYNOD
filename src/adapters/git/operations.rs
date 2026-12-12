@@ -1,4 +1,5 @@
 //! Access to the existing team's manifest without checking out user files.
+use super::verified;
 use crate::application::{letters::DeliveryStep, setup::NewTeam};
 use std::{io, path::Path, process::Command};
 
@@ -258,6 +259,11 @@ pub fn published_snapshot(
     team: &NewTeam,
     remote: &str,
 ) -> io::Result<(NewTeam, Vec<crate::application::letters::PublishedLetter>)> {
+    let board = fetch_board(root, team, remote)?;
+    Ok((board.team, board.letters))
+}
+
+fn fetch_board(root: &Path, team: &NewTeam, remote: &str) -> io::Result<VerifiedBoard> {
     use crate::application::letters::PublishedLetter;
     #[derive(serde::Deserialize)]
     struct Envelope {
@@ -288,7 +294,7 @@ pub fn published_snapshot(
     if let Some(board) = cached_board(root, team, remote)?
         && board.revision == revision
     {
-        return Ok((board.team, board.letters));
+        return Ok(board);
     }
     let actual: NewTeam = serde_json::from_slice(&git(&cache, &["show", "FETCH_HEAD:team.json"])?)?;
     actual.validate()?;
@@ -400,17 +406,14 @@ pub fn published_snapshot(
         team: actual,
         letters: result,
     };
-    git(
-        &cache,
-        &["update-ref", "refs/synod/verified-main", &board.revision],
-    )?;
+    git(&cache, &["update-ref", verified::MAIN, &board.revision])?;
     let dir = root.join("teams").join(team.id());
     let temp = dir.join("verified-board.tmp");
     let file = std::fs::File::create(&temp)?;
     serde_json::to_writer(&file, &board)?;
     file.sync_all()?;
     std::fs::rename(temp, dir.join("verified-board.json"))?;
-    Ok((board.team, board.letters))
+    Ok(board)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1194,7 +1197,11 @@ pub(crate) fn change_task_observed(
         ));
     }
     for _ in 0..3 {
-        let board = published_letters(root, team, remote)?;
+        let VerifiedBoard {
+            revision,
+            letters: board,
+            ..
+        } = fetch_board(root, team, remote)?;
         let letter = board
             .iter()
             .find(|l| l.id == target)
@@ -1248,7 +1255,6 @@ pub(crate) fn change_task_observed(
             }
         }
         let cache = root.join("teams").join(team.id()).join("repo.git");
-        let base = git(&cache, &["rev-parse", "FETCH_HEAD"])?;
         let dir = root
             .join("teams")
             .join(team.id())
@@ -1258,17 +1264,13 @@ pub(crate) fn change_task_observed(
         git(&dir, &["init"])?;
         git(&dir, &["config", "user.name", &intent.actor])?;
         git(&dir, &["config", "user.email", "synod@localhost"])?;
-        git(
-            &dir,
-            &["fetch", "--no-tags", "--", remote, "refs/heads/main"],
-        )?;
-        if git(&dir, &["rev-parse", "FETCH_HEAD"])? != base {
+        let source = verified::source(&cache, &revision);
+        let verified::TaskBase::Verified(base) =
+            verified::task_base(&revision, source, remote, &mut |args| git(&dir, args))?
+        else {
             continue;
-        }
-        git(
-            &dir,
-            &["switch", "--discard-changes", "--detach", "FETCH_HEAD"],
-        )?;
+        };
+        git(&dir, &["switch", "--discard-changes", "--detach", base])?;
         commit(&dir, &msg)?;
         if !git(&dir, &["diff", "--name-only", "HEAD^", "HEAD"])?.is_empty() {
             return Err(io::Error::other("Unexpected task event paths"));
@@ -1285,4 +1287,83 @@ pub(crate) fn change_task_observed(
         }
     }
     Err(io::Error::other("Task publication not confirmed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::letters::{ChecklistChange, Draft, TaskChange};
+
+    #[test]
+    fn task_retry_preserves_a_concurrent_edit_after_the_local_receipt() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("synod-task-race-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let bare = root.join("team.git");
+        std::fs::create_dir(&bare)?;
+        git(&bare, &["init", "--bare"])?;
+        let remote = bare.to_str().expect("test repository path");
+        let team: NewTeam =
+            serde_json::from_str(include_str!("../../../tests/fixtures/v1/team/team.json"))?;
+        let intent = |actor: &str, operation: &str| InitialCommit {
+            actor: actor.into(),
+            timestamp: "2026-11-26T08:00:00Z".into(),
+            operation: operation.into(),
+        };
+        let alice = "member-alice";
+        let bob = "member-bob";
+        publish_initial(&root, remote, &team, &intent(alice, "setup"))?;
+        let publish = FrozenSend {
+            key: "1-1".into(),
+            timestamp: "2026-11-26T08:00:00Z".into(),
+            actor: alice.into(),
+            team: team.id().into(),
+            draft: Draft {
+                to: bob.into(),
+                title: "Review".into(),
+                body: "- [ ] Chart\n- [ ] Table".into(),
+                ..Draft::default()
+            },
+        };
+        send_letter(&root, &team, remote, &publish)?;
+        let board = published_letters(&root, &team, remote)?;
+        let id = &board[0].id;
+        let check = |line| {
+            TaskChange::Checklist(ChecklistChange {
+                line,
+                checked: true,
+            })
+        };
+        let mut attempts = 0;
+        let mut competing = Ok(());
+        change_task_observed(
+            &root,
+            &team,
+            remote,
+            id,
+            &intent(alice, "chart"),
+            &check(0),
+            &mut || {
+                attempts += 1;
+                if attempts == 1 {
+                    competing = change_task(
+                        &root.join("peer"),
+                        &team,
+                        remote,
+                        id,
+                        &intent(bob, "table"),
+                        &check(1),
+                    );
+                }
+            },
+        )?;
+        competing?;
+        assert_eq!(attempts, 2);
+        let letters = published_letters(&root.join("reader"), &team, remote)?;
+        let letter = &letters[0];
+        assert_eq!(letter.events.len(), 3);
+        assert_eq!(letter.events[1].actor_id, bob);
+        assert_eq!(letter.events[2].actor_id, alice);
+        assert_eq!(letter.progress_done, 2);
+        std::fs::remove_dir_all(root)
+    }
 }

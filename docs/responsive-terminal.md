@@ -571,3 +571,65 @@ in 19 ms and accepted the next character in 2 ms. The local receipt took
 6.909 s. These timings are samples, not latency guarantees. The remote heads
 were identical before and after the runs. All write tests used local bare
 repositories or intercepted outgoing pushes. No material design deviations.
+
+## 8. Preparing task updates from a verified revision
+
+### Design v1, pending review
+
+In a local PTY, submitting a completion checkbox behind a held startup fetch
+produced no output for 1.718 s after a page-down key. Releasing the fetch
+allowed the local commit and only then the page turn at 2.380 s. The test
+recorded one startup fetch and then two more remote fetches before the push,
+followed by one confirmation fetch. Address the redundant transfer here and
+the reader interaction separately.
+
+Keep the first task fetch, every authorization, event, conflict, subtask and
+no-op check, and the normal fast-forward push and confirmation. Inside the Git
+adapter keep the freshly fetched board and its exact revision together. The
+public snapshot and published-letters APIs continue to return the same data.
+Use the existing verified-main ref in the local bare cache to acquire that
+commit in the task's isolated repository. Share the local source checks and
+transfer with draft preparation. If local acquisition is unavailable, fetch
+remote main as before. A changed remote base requires a full retry through the
+existing bounded loop. Check out only the revision that passed verification.
+
+Test the normal call sequence, missing and outdated local refs, local fetch
+failure, remote errors and concurrent movement. Confirm that the parent is
+correct, task changes still affect only commit metadata and repeated operations
+remain idempotent. Count actual Git calls in the held-writer terminal scenario.
+
+### Independent review and revision v2
+
+* Reading FETCH_HEAD again after validation would silently pair the wrong
+  letter data with a later revision. Return the complete verified board
+  internally, including on a cache hit. Parse the full object ID before
+  passing it as an argument and detach at that exact commit. A changing
+  local ref cannot substitute another commit.
+* Keep Git execution in `operations`. A private `git::verified` helper
+  accepts a command callback for isolated transfer tests. Only absolute,
+  non-symlink cache directories with an exact verified ref qualify. Require
+  the expected object to be a commit after a cache transfer. A bad source is
+  a miss. For drafts keep the existing single transfer by advertised IDs on
+  a miss and the joint fetch for an existing draft.
+* A concurrent change after the first fetch can still reject the push.
+  Retry against a fresh board and re-evaluate the operation as before.
+  Do not weaken the non-force push, allow a different parent, or treat the
+  local receipt as remote confirmation. Exercise an absent ref in a real
+  repository and verify both the fallback parent and a subsequent cache hit.
+
+Approved for tasks and the shared verified-main transport only. No new
+history, permissions, dependencies, wire messages or persistent state.
+
+### Implementation review
+
+| Requirement | Implementation and evidence |
+| --- | --- |
+| One remote fetch before a task commit | `operations::fetch_board` keeps the revision with its data. `verified::task_base` and the draft preparer share the local transfer. The same PTY run reduced remote commands from five to four including startup, push and confirmation. |
+| Cache misses | Unit tests cover invalid IDs, wrong object types, failed and moving refs, and remote errors. `tests/live_client.rs` drops only the synthetic cache ref, checks the parent and remote fallback, then proves the next change uses the restored cache. |
+| Concurrent edits | The observer test in `operations.rs` publishes a peer's checklist edit between the first local commit and push. It takes two attempts. A fresh reader sees both authors and two completed items, each recorded once. |
+
+The 102 tests including docs passed. Formatting and diff checks passed, with
+16 existing warnings from Clippy. Nightly branch coverage reached 92.31% in
+`verified.rs`, 100% in the draft preparer, 58.61% in the wider operations
+module and 51.06% overall. The PTY still waited for a receipt before paging,
+as expected for this adapter-only change. No deviations from v2.

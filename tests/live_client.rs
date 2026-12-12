@@ -235,12 +235,41 @@ fn sends_and_replies_with_frozen_attachments_and_independent_references() -> io:
         0
     );
     use synod::application::letters::ChecklistChange;
+    let local_team = root.join("teams").join(team.id());
+    let cache = local_team.join("repo.git");
     for checked in [true, false] {
+        let revision = |name: &str| -> io::Result<Vec<u8>> {
+            let result = Command::new("git")
+                .arg("-C")
+                .arg(&bare)
+                .args(["rev-parse", "--verify", name])
+                .output()?;
+            assert!(result.status.success());
+            Ok(result.stdout)
+        };
+        let parent = revision("main")?;
+        if checked {
+            // Simulate a verified board whose local ref is missing.
+            let lost_ref = Command::new("git")
+                .arg("-C")
+                .arg(&cache)
+                .args(["update-ref", "-d", "refs/synod/verified-main"])
+                .output()?;
+            assert!(lost_ref.status.success());
+        }
+        let operation = if checked { "tick" } else { "untick" };
         task(
             &original.id,
-            if checked { "tick" } else { "untick" },
+            operation,
             TaskChange::Checklist(ChecklistChange { line: 1, checked }),
         )?;
+        assert_eq!(revision("main^")?, parent);
+        let candidate = local_team
+            .join("worktrees")
+            .join(format!("event-{operation}"));
+        assert!(candidate.join(".git").is_dir());
+        // Only the remote fallback writes FETCH_HEAD in this new repository.
+        assert_eq!(candidate.join(".git/FETCH_HEAD").exists(), checked);
         let clean = root.join(if checked {
             "fresh-checked"
         } else {
