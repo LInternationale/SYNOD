@@ -285,3 +285,83 @@ for its view, 100% for rows, search and selector, 90.48% for tui/mod.rs and
 47.64% overall. The live terminal loop remains outside the automated coverage
 run (0% in live.rs). Its PTY checks are separate. The implementation follows
 the reviewed scope through v4 with no interface or dependency changes.
+
+## 4. Shortening the wait for a draft commit
+
+### Design v2, reviewed for implementation
+
+F1 remains interactive but a new draft still waits for a main fetch followed
+by a second network call to check its destination. An edit can require a third
+call to fetch the draft. Shorten preparation for save and the shared draft
+preparation used by send. Keep the current receipt point, serialized writer,
+identity check, branch ownership, merge checks and confirmation after push.
+
+In the Git adapter, introduce a private preparation module. Request only main
+and the exact current draft ref in one advertisement. Parse the returned names
+and full object IDs into a main revision and an optional draft revision. Treat
+absence of main as an error. Ensure both commits are available in the
+operation's existing isolated repository before passing their coordinates
+to the existing draft loader and candidate builder. Never choose the target
+from an unchecked line of Git output.
+
+For an absent draft whose main matches the local verified main ref, fetch
+that ref locally. Otherwise materialize main and any existing draft together
+in one remote fetch. Leave the bare cache, source branch and team main alone.
+Read the team manifest at the selected main commit. Retain the comparison
+against the original cloud revision and the original parent selection. If a
+conflict needs a fork, inspect that operation-specific branch at the point of
+use, including on retries.
+
+Test fresh, stale and unavailable local caches, malformed and changed remote
+refs, existing copies, network failure and confirmation. Use direct Git command
+doubles for request counts and isolated bare repositories for actual commits,
+forks, retries, send and merge behavior. Recheck the terminal with intercepted
+pushes, then repeat the workspace, coverage, lint and format checks.
+
+### Independent review
+
+* Git can match the tail of a ref name. Reject extra, nested, duplicate,
+  malformed and mixed-width advertisements. Check the same exact ref on
+  post-push confirmation. Keep draft IDs and actor validation ahead of the
+  listing. The listing sends no title, body or attachment bytes.
+* A bare repository can include unpublished local work. A remote-supplied
+  object ID is insufficient authority to reuse arbitrary local commits.
+  Restrict the shortcut to an absent draft and the exact verified main ref.
+  Use a local absolute directory path as a transport source, never a remote
+  name from config. If the ref is stale or local transport fails, fall back
+  to the normal remote. Do not change Git protocol permissions or configure
+  alternates.
+* A branch may advance midway through preparation. Fetch by the advertised
+  full object IDs and check commit types before handing them to the caller.
+  A missing object fails the attempt, preserving the existing pending intent.
+  An ordinary fast-forward push must still succeed and be independently
+  confirmed. Do not preselect or cache a fork's head. Keep the same logic
+  for confirming existing identical content and rejecting a different team.
+* Retain candidate isolation through the existing operation directory. Do
+  not use mutable FETCH_HEAD for the manifest or subsequent draft reads.
+  The published main check performed separately by send must stay in place.
+
+Approved with these constraints. An isolated HTTPS sample after the initial
+refresh measured 3.718 s from F1 to the local receipt before this change,
+including a remote main fetch and a separate draft tip lookup. Remote pushes
+in that exercise were intercepted locally.
+
+### Implementation review
+
+| Requirement | Implementation and evidence |
+| --- | --- |
+| Reduce the calls before a receipt | `drafts/preparation.rs` lists exactly main and the current copy, parses immutable IDs and checks commit types. Command doubles verify one fetch for two advertised objects, or one local transfer for a fresh draft with matching main. |
+| Preserve the verified board | The two-device test in `tests/live_client.rs` advances main between saves. The first and second commits have the right parents. The original verified ref is unchanged. The new unit tests also exercise unusable paths, a changed local ref, transfer errors and invalid advertisements. |
+| Preserve safety on races | `drafts.rs` reads the manifest by ID and observes a fork only if needed. Bare repository tests insert a competing push inside the local receipt callback, reject a push to an unchanged destination and check a retry. They cover mismatched teams, authors, envelopes and attachment IDs. |
+| Measure actual save latency | In the same HTTPS exercise after the initial sync, F1 to receipt took 2.390 s. With local transport deliberately unavailable it took 3.736 s and used the remote fallback. The next typed character appeared in 2 ms in both runs. These measurements end at the local receipt. |
+
+The 84 workspace tests including docs, formatting and diff checks passed.
+Clippy completed with the existing 17 warnings. Nightly measured 97.22% branch
+coverage in preparation.rs, 87.50% in drafts.rs and 49.02% overall. The
+implementation matches the reviewed preparation design.
+
+A separate interrupted-publication exercise exposed an existing recovery gap
+both before and after this change. A later F1 can depend on a local parent
+commit which never reached the remote. On restart, the latest text was
+available locally but the pending save could not publish. Address this in
+the next reviewed step.

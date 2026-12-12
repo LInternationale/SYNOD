@@ -11,6 +11,8 @@ use std::{
 };
 
 mod discovery;
+mod preparation;
+use preparation::tip;
 
 fn safe(s: &str) -> bool {
     !s.is_empty()
@@ -40,15 +42,6 @@ fn repository(root: &Path, team: &NewTeam) -> io::Result<PathBuf> {
 fn branch(actor: &str, letter: &str, copy: &str) -> String {
     format!("refs/heads/drafts/{actor}/{letter}/{copy}")
 }
-fn tip(dir: &Path, remote: &str, reference: &str) -> io::Result<Option<String>> {
-    Ok(
-        decode(git(dir, &["ls-remote", "--refs", "--", remote, reference])?)?
-            .split_whitespace()
-            .next()
-            .map(str::to_owned),
-    )
-}
-
 fn load(dir: &Path, actor: &str, c: CloudDraft) -> io::Result<Draft> {
     #[derive(Deserialize)]
     struct Asset {
@@ -251,40 +244,37 @@ fn prepare_or_publish(
     git(&dir, &["init"])?;
     git(&dir, &["config", "user.name", &s.actor])?;
     git(&dir, &["config", "user.email", "synod@localhost"])?;
-    git(
-        &dir,
-        &["fetch", "--no-tags", "--", remote, "refs/heads/main"],
-    )?;
-    let main = decode(git(&dir, &["rev-parse", "FETCH_HEAD"])?)?
-        .trim()
-        .to_owned();
-    let manifest: NewTeam = serde_json::from_slice(&git(&dir, &["show", "FETCH_HEAD:team.json"])?)?;
+    let cache = root.join("teams").join(team.id()).join("repo.git");
+    let heads = preparation::prepare(&dir, &cache, remote, &branch(&s.actor, &letter, primary))?;
+    let main = heads.main;
+    let manifest: NewTeam =
+        serde_json::from_slice(&git(&dir, &["show", &format!("{main}:team.json")])?)?;
     if manifest.id() != team.id() {
         return Err(io::Error::other("Remote team mismatch"));
     }
     let files = originals(s)?;
     for copy in [primary, fork.as_str()] {
         let reference = branch(&s.actor, &letter, copy);
-        let expected = if copy == primary {
-            original.map(|c| c.revision.as_str())
+        let fork_tip;
+        let (observed, expected) = if copy == primary {
+            (
+                heads.draft.as_deref(),
+                original.map(|c| c.revision.as_str()),
+            )
         } else {
-            None
+            fork_tip = preparation::fetch_fork(&dir, remote, &reference)?;
+            (fork_tip.as_deref(), None)
         };
-        let mut observed = tip(&dir, remote, &reference)?;
         let msg = commit_message(
             "draft.saved",
             s,
             &format!("letter_id = \"{letter}\"\ncopy_id = \"{copy}\""),
         )?;
-        if observed.is_some() {
-            git(&dir, &["fetch", "--no-tags", "--", remote, &reference])?;
-            let oid = decode(git(&dir, &["rev-parse", "FETCH_HEAD"])?)?
-                .trim()
-                .to_owned();
+        if let Some(oid) = observed {
             let c = CloudDraft {
                 letter: letter.clone(),
                 copy: copy.into(),
-                revision: oid.clone(),
+                revision: oid.into(),
             };
             let mut existing = load(&dir, &s.actor, c.clone())?;
             existing.reference = s.draft.reference.clone();
@@ -292,9 +282,8 @@ fn prepare_or_publish(
             if existing == s.draft {
                 return Ok(c);
             }
-            observed = Some(oid);
         }
-        if observed.as_deref() != expected {
+        if observed != expected {
             continue;
         }
         let base = original.map(|c| c.revision.as_str()).unwrap_or(&main);
@@ -354,9 +343,177 @@ fn prepare_or_publish(
                 }
                 return Err(io::Error::other("Draft confirmation changed; retry"));
             }
-            Err(e) if tip(&dir, remote, &reference)? == observed => return Err(e),
+            Err(e) if tip(&dir, remote, &reference)?.as_deref() == observed => return Err(e),
             Err(_) => continue,
         }
     }
     Err(io::Error::other("Conflicting cloud draft revisions"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::git::operations::{InitialCommit, publish_initial, published_snapshot};
+
+    const ACTOR: &str = "member-alice";
+    const TIME: &str = "2026-11-26T08:00:00Z";
+
+    fn fixture(label: &str) -> io::Result<(PathBuf, NewTeam, String)> {
+        let root = std::env::temp_dir().join(format!("synod-{label}-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let team = serde_json::from_str(include_str!("../../../tests/fixtures/v1/team/team.json"))?;
+        let bare = root.join("remote.git");
+        fs::create_dir(&bare)?;
+        git(&bare, &["init", "--bare"])?;
+        let remote = bare.to_str().expect("fixture path").to_owned();
+        publish_initial(
+            &root,
+            &remote,
+            &team,
+            &InitialCommit {
+                actor: ACTOR.into(),
+                timestamp: TIME.into(),
+                operation: "setup".into(),
+            },
+        )?;
+        Ok((root, team, remote))
+    }
+
+    fn edit(key: &str, team: &NewTeam, cloud: Option<CloudDraft>) -> FrozenSend {
+        FrozenSend {
+            key: key.into(),
+            actor: ACTOR.into(),
+            timestamp: TIME.into(),
+            team: team.id().into(),
+            draft: Draft {
+                title: "Revision".into(),
+                body: key.into(),
+                cloud,
+                ..Draft::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_concurrent_push_after_the_receipt_preserves_both_versions() -> io::Result<()> {
+        let (root, team, remote) = fixture("draft-race")?;
+        let first = save(&root, &team, &remote, &edit("1-1", &team, None))?;
+        let change = edit("2-1", &team, Some(first.clone()));
+        let other = edit("3-1", &team, Some(first));
+        let mut ready = Vec::new();
+        let fork = save_observed(&root, &team, &remote, &change, &mut |candidate| {
+            if candidate.copy == "primary" {
+                save(&root.join("other"), &team, &remote, &other)?;
+            }
+            ready.push(candidate.copy);
+            Ok(())
+        })?;
+        assert_eq!(ready, ["primary", "copy-2-1"]);
+        assert_eq!(fork.copy, "copy-2-1");
+        assert_eq!(save(&root, &team, &remote, &change)?, fork);
+        let (drafts, _) = discover(&root, &team, &remote, ACTOR)?;
+        let mut bodies: Vec<_> = drafts.iter().map(|d| d.body.as_str()).collect();
+        bodies.sort_unstable();
+        assert_eq!(bodies, ["2-1", "3-1"]);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn rejected_push_with_unchanged_destination_does_not_fork() -> io::Result<()> {
+        let (root, team, remote) = fixture("draft-refusal")?;
+        let op = edit("1-1", &team, None);
+        // An existing parent ref prevents creating a child in this temporary repository.
+        let prefix = format!("refs/heads/drafts/{ACTOR}/{}", op.letter());
+        git(
+            Path::new(&remote),
+            &["update-ref", &prefix, "refs/heads/main"],
+        )?;
+        let mut copies = Vec::new();
+        let result = save_observed(&root, &team, &remote, &op, &mut |candidate| {
+            copies.push(candidate.copy);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(copies, ["primary"]);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn advertised_copy_cannot_substitute_other_letters_authors_or_attachment_paths()
+    -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("synod-invalid-copy-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        git(&root, &["init"])?;
+        let path = root.join("letters/one");
+        fs::create_dir_all(&path)?;
+        for (letter, actor, expected) in [
+            ("other", ACTOR, "Cloud draft identity mismatch"),
+            ("one", "member-bob", "Cloud draft identity mismatch"),
+            ("one", ACTOR, "Invalid cloud attachment ID"),
+        ] {
+            let envelope = serde_json::json!({
+                "letter_id": letter, "from": actor, "to": "member-bob", "title": "Copy",
+                "attachments": [{"attachment_id": "../invalid", "filename": "image.png"}]
+            });
+            fs::write(path.join("envelope.json"), serde_json::to_vec(&envelope)?)?;
+            git(&root, &["add", "--", "letters"])?;
+            git(
+                &root,
+                &[
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=test@localhost",
+                    "commit",
+                    "-m",
+                    "test: reject invalid draft metadata",
+                ],
+            )?;
+            let revision = decode(git(&root, &["rev-parse", "HEAD"])?)?.trim().into();
+            let copy = CloudDraft {
+                letter: "one".into(),
+                copy: "primary".into(),
+                revision,
+            };
+            assert_eq!(
+                load(&root, ACTOR, copy).err().map(|e| e.to_string()),
+                Some(expected.into())
+            );
+        }
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn save_and_discovery_enforce_the_same_team_and_author() -> io::Result<()> {
+        let (root, team, remote) = fixture("draft-identity")?;
+        let wrong: NewTeam = serde_json::from_str(
+            &include_str!("../../../tests/fixtures/v1/team/team.json")
+                .replace(team.id(), "team-other"),
+        )?;
+        let op = edit("1-1", &team, None);
+        assert!(save(&root, &wrong, &remote, &op).is_err());
+        assert!(save(&root, &wrong, &remote, &edit("1-1", &wrong, None)).is_err());
+        assert!(save(&root, &team, &remote, &edit("../bad", &team, None)).is_err());
+        assert!(discover(&root, &wrong, &remote, ACTOR).is_err());
+        assert!(discover_verified(&root, &team, &remote, "unknown").is_err());
+        let mut change = edit("2-1", &team, None);
+        change.actor = "unknown".into();
+        assert!(save(&root, &team, &remote, &change).is_err());
+        change.actor = "assistant-alice".into();
+        published_snapshot(&root, &team, &remote)?;
+        save(&root, &team, &remote, &change)?;
+        assert_eq!(discover(&root, &team, &remote, &change.actor)?.0.len(), 1);
+        assert_eq!(
+            discover_verified(&root, &team, &remote, &change.actor)?
+                .0
+                .len(),
+            1
+        );
+        assert!(
+            discover_verified(&root, &team, &remote, ACTOR)?
+                .0
+                .is_empty()
+        );
+        fs::remove_dir_all(root)
+    }
 }

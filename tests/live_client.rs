@@ -462,6 +462,67 @@ fn cloud_drafts_survive_device_changes_and_diverging_edits() -> io::Result<()> {
 }
 
 #[test]
+fn new_drafts_follow_advertised_main_without_changing_a_stale_verified_board() -> io::Result<()> {
+    use synod::{adapters::git::drafts, application::letters::Draft};
+    let root = std::env::temp_dir().join(format!("synod-save-base-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let bare = root.join("remote.git");
+    let init = Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&bare)
+        .output()?;
+    assert!(init.status.success());
+    let repo = bare.to_str().expect("fixture path");
+    let team: NewTeam = serde_json::from_str(include_str!("fixtures/v1/team/team.json"))?;
+    let (device, writer) = (root.join("device"), root.join("writer"));
+    let actor = "member-alice";
+    let timestamp = "2026-11-26T08:00:00Z";
+    operations::publish_initial(
+        &writer,
+        repo,
+        &team,
+        &operations::InitialCommit {
+            actor: actor.into(),
+            timestamp: timestamp.into(),
+            operation: "setup".into(),
+        },
+    )?;
+    let operation = |key: &str, title: &str| operations::FrozenSend {
+        key: key.into(),
+        timestamp: timestamp.into(),
+        actor: actor.into(),
+        team: team.id().into(),
+        draft: Draft {
+            to: "member-chen".into(),
+            title: title.into(),
+            ..Draft::default()
+        },
+    };
+    let rev = |dir: &Path, name: &str| -> io::Result<Vec<u8>> {
+        let result = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "--verify", name])
+            .output()?;
+        assert!(result.status.success());
+        Ok(result.stdout)
+    };
+    operations::published_snapshot(&device, &team, repo)?;
+    let cache = device.join("teams").join(team.id()).join("repo.git");
+    let verified = rev(&cache, "refs/synod/verified-main")?;
+    let first = drafts::save(&device, &team, repo, &operation("1-1", "First"))?;
+    assert_eq!(rev(&bare, &format!("{}^", first.revision))?, verified);
+    operations::send_letter(&writer, &team, repo, &operation("2-1", "Publication"))?;
+    let advanced = rev(&bare, "refs/heads/main")?;
+    assert_ne!(advanced, verified);
+    let second = drafts::save(&device, &team, repo, &operation("3-1", "Second"))?;
+    assert_eq!(rev(&bare, &format!("{}^", second.revision))?, advanced);
+    assert_eq!(rev(&cache, "refs/synod/verified-main")?, verified);
+    assert_eq!(rev(&bare, "refs/heads/main")?, advanced);
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn idle_session_fetches_and_retains_the_verified_board_offline() -> io::Result<()> {
     use std::time::{Duration, Instant};
     use synod::session::{
