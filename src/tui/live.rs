@@ -1,6 +1,6 @@
 //! Interactive terminal client.
 use super::{
-    bulletin::{BoardAction, BoardRows, Bulletin, DraftView},
+    bulletin::{BoardAction, BoardRows, Bulletin, Filter, Selector},
     preferences::ThemeColor,
 };
 use crate::{
@@ -43,7 +43,21 @@ impl Term {
         &mut self,
         render: impl FnOnce(&mut ratatui::Frame<'_>),
     ) -> io::Result<ratatui::CompletedFrame<'_>> {
+        self.draw_with_hint(|frame, _| render(frame))
+    }
+    fn draw_with_hint(
+        &mut self,
+        render: impl FnOnce(&mut ratatui::Frame<'_>, u16),
+    ) -> io::Result<ratatui::CompletedFrame<'_>> {
         let (jobs, _, activities) = self.queue()?;
+        let status = self.status_text(&jobs, &activities)?;
+        self.draw_status(&status, render)
+    }
+    fn status_text(
+        &mut self,
+        jobs: &[DeliveryRow],
+        activities: &[RemoteActivity],
+    ) -> io::Result<String> {
         let status = match &mut self.status {
             Some(client) => match client.request(Request::PublicationStatus)? {
                 Reply::PublicationStatus(state) => match state {
@@ -76,14 +90,21 @@ impl Term {
                     .map(|j| format!("等待 · {}", j.title))
             })
             .unwrap_or(status);
+        Ok(status.replace(char::is_control, " "))
+    }
+    fn draw_status(
+        &mut self,
+        status: &str,
+        render: impl FnOnce(&mut ratatui::Frame<'_>, u16),
+    ) -> io::Result<ratatui::CompletedFrame<'_>> {
         self.terminal.draw(|f| {
-            render(f);
-            if !status.is_empty() && !f.area().is_empty() {
-                let text = format!(" {status}");
-                let area = f.area();
-                let width = (ratatui::text::Span::raw(&text)
-                    .width()
-                    .min(usize::from(area.width) / 2)) as u16;
+            let text = format!(" {status}");
+            let area = f.area();
+            let width = ratatui::text::Span::raw(&text)
+                .width()
+                .min(usize::from(area.width) / 2) as u16;
+            render(f, area.width - width);
+            if !status.is_empty() && !area.is_empty() {
                 let rect = Rect::new(area.right() - width, area.bottom() - 1, width, 1);
                 self.footer = rect;
                 if self.footer_focus {
@@ -123,6 +144,22 @@ impl Term {
 #[path = "queue_view.rs"]
 mod queue_view;
 use queue_view::{spinner, step_name};
+// Only the bulletin consumes paste events. Restore normal input for every subpage.
+struct BoardPaste;
+
+impl BoardPaste {
+    fn enable() -> io::Result<Self> {
+        execute!(io::stdout(), event::EnableBracketedPaste)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for BoardPaste {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), event::DisableBracketedPaste);
+    }
+}
+
 struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
@@ -394,7 +431,9 @@ fn app(t: &mut Term, file: &Path) -> io::Result<()> {
         identities(t, &mut client, color)?
     }
     let mut board = Bulletin::default();
-    let mut filter = [false; 2];
+    let mut filter = Filter::default();
+    let mut identity = String::new();
+    let mut paste = BoardPaste::enable()?;
     'refresh: loop {
         let Reply::Board {
             actor,
@@ -404,109 +443,72 @@ fn app(t: &mut Term, file: &Path) -> io::Result<()> {
         else {
             return Err(io::Error::other("Missing local bulletin"));
         };
-        let (queue, _, _) = t.queue()?;
-        let pending: Vec<_> = queue
-            .iter()
-            .filter(|r| r.actor == actor && !published.iter().any(|l| l.id == r.letter))
-            .collect();
-        let draft_views: Vec<_> = drafts
-            .iter()
-            .filter(|d| {
-                !queue
-                    .iter()
-                    .any(|r| r.actor == actor && r.reference == d.reference)
-            })
-            .map(|d| DraftView {
-                reference: &d.reference,
-                title: &d.title,
-            })
-            .collect();
-        let labels: std::collections::HashMap<_, _> = published
-            .iter()
-            .map(|l| {
-                (
-                    &l.id,
-                    format!(
-                        "{} {}",
-                        if l.unread && l.author != actor {
-                            "*"
-                        } else {
-                            " "
-                        },
-                        l.title
-                    ),
-                )
-            })
-            .collect();
-        let views: Vec<_> = published
-            .iter()
-            .filter(|l| {
-                filter == [false; 2]
-                    || !actor.is_empty()
-                        && (filter[0] && l.to == actor || filter[1] && l.cc.contains(&actor))
-            })
-            .map(|l| super::LetterView {
-                id: &l.id,
-                title: labels.get(&l.id).map_or(l.title.as_str(), String::as_str),
-                body: "",
-            })
-            .collect();
-        let rows = BoardRows::new(
-            if filter == [false; 2] {
-                &draft_views
-            } else {
-                &[]
-            },
-            &views,
-        )
-        .queued(if filter == [false; 2] { &pending } else { &[] }, spinner());
+        if identity != actor {
+            board = Bulletin::default();
+            filter = Filter::default();
+            identity.clone_from(&actor);
+        }
+        let Reply::Team(Some(profile)) = client.request(Request::Profile)? else {
+            return Err(io::Error::other("Missing team roster"));
+        };
+        let (queue, _, activities) = t.queue()?;
+        let status = t.status_text(&queue, &activities)?;
+        let rows = BoardRows::local(
+            &actor,
+            &profile.team.roster(),
+            &published,
+            &drafts,
+            &queue,
+            spinner(),
+            filter,
+        );
+        let interval = if rows.sending() {
+            std::time::Duration::from_millis(120)
+        } else {
+            std::time::Duration::from_secs(1)
+        };
+        let refresh = std::time::Instant::now() + interval;
         let action = loop {
-            let area = t.draw(|f| board.render_with_theme(f, &rows, color))?.area;
-            if !event::poll(
-                if pending
-                    .iter()
-                    .any(|r| !matches!(r.state, DeliveryState::Failed(..)))
-                {
-                    std::time::Duration::from_millis(120)
-                } else {
-                    std::time::Duration::from_secs(1)
-                },
-            )? {
+            let active = !t.footer_has_focus();
+            let area = t
+                .draw_status(&status, |f, width| {
+                    board.draw(f, &rows, color, active, width)
+                })?
+                .area;
+            let remaining = refresh.saturating_duration_since(std::time::Instant::now());
+            if !event::poll(remaining)? {
                 continue 'refresh;
             }
             let e = t.page_input(board.last_action(), color)?;
             if let Some(action) = board.handle(e, area, &rows) {
                 break action;
             }
-        };
-        match action {
-            BoardAction::Queued(id) => {
-                if let Some(row) = pending.iter().find(|r| r.letter == id)
-                    && matches!(row.state, DeliveryState::Failed(..))
-                {
-                    if let Reply::Draft(d) =
-                        client.request(Request::OpenDraft(row.reference.clone()))?
-                    {
-                        compose(t, &mut client, &roots.state, color, d, &published)?;
-                    }
-                } else {
-                    match client.request(Request::ReadQueued(id)) {
-                        Ok(Reply::QueuedLetter(d)) => {
-                            queued_letter(t, &mut client, color, &d, &actor, &published)?
-                        }
-                        Ok(Reply::Letter(l)) => task_detail(t, &mut client, color, &l, &published)?,
-                        Err(e) => notice(t, color, &e.to_string())?,
-                        _ => return Err(io::Error::other("Missing frozen letter")),
-                    }
-                }
+            if std::time::Instant::now() >= refresh {
+                continue 'refresh;
             }
+        };
+        drop(paste);
+        match action {
+            BoardAction::Queued(id) => match client.request(Request::ReadQueued(id)) {
+                Ok(Reply::QueuedLetter(d)) => {
+                    queued_letter(t, &mut client, color, &d, &actor, &published)?
+                }
+                Ok(Reply::Letter(l)) => task_detail(t, &mut client, color, &l, &published)?,
+                Err(e) => notice(t, color, &e.to_string())?,
+                _ => return Err(io::Error::other("Missing frozen letter")),
+            },
             BoardAction::Read(id) => {
-                if let Reply::Letter(l) = client.request(Request::Read(id))? {
-                    task_detail(t, &mut client, color, &l, &published)?
+                match client.request(Request::Read(id)) {
+                    Ok(Reply::Letter(l)) => task_detail(t, &mut client, color, &l, &published)?,
+                    Err(e) => notice(t, color, &e.to_string())?,
+                    _ => return Err(io::Error::other("Missing published letter")),
                 }
                 board.return_to_list();
             }
-            BoardAction::Filter => filter_page(t, color, &mut filter)?,
+            BoardAction::Filter => {
+                filter_page(t, color, &mut filter, &rows, board.query())?;
+                board.return_to_list();
+            }
             BoardAction::Compose => compose(
                 t,
                 &mut client,
@@ -548,6 +550,7 @@ fn app(t: &mut Term, file: &Path) -> io::Result<()> {
                 workspace(t, &mut client, color, &roots.work, false)?;
             }
         }
+        paste = BoardPaste::enable()?;
     }
 }
 fn identities(t: &mut Term, client: &mut Client, color: ThemeColor) -> io::Result<()> {
@@ -1253,62 +1256,21 @@ pub(super) fn workspace(
     }
 }
 
-/// Edit a roster or reference selection without mutating the caller's values on Escape.
-fn filter_page(t: &mut Term, color: ThemeColor, filter: &mut [bool; 2]) -> io::Result<()> {
-    let mut focus = 0usize;
+/// Edit the local address scope and unread condition on the current snapshot.
+fn filter_page(
+    t: &mut Term,
+    color: ThemeColor,
+    filter: &mut Filter,
+    board: &BoardRows<'_>,
+    query: &str,
+) -> io::Result<()> {
+    let mut selector = Selector::new(filter, board, query);
     loop {
-        let mut rows = Vec::new();
-        t.draw(|f| {
-            let page = super::page("筛选", color);
-            let inner = page.inner(f.area());
-            f.render_widget(page, f.area());
-            for (i, name) in ["全部信件", "发给我的", "抄送我的"].iter().enumerate() {
-                let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
-                f.render_widget(
-                    Paragraph::new(super::checkbox(
-                        if i == 0 {
-                            *filter == [false; 2]
-                        } else {
-                            filter[i - 1]
-                        },
-                        *name,
-                        i == focus,
-                        color,
-                    )),
-                    row,
-                );
-                rows.push((i, row));
-            }
-            f.render_widget(
-                Paragraph::new("space · 切换筛选    enter · 完成选择"),
-                Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
-            );
-        })?;
-        match t.page_input(focus == 2, color)? {
-            Event::Key(k) if k.kind == KeyEventKind::Press => match k.code {
-                KeyCode::Esc | KeyCode::Enter => return Ok(()),
-                KeyCode::Char(' ') => {}
-                code if let Some(next) = super::focus_step(code, focus, 3, &rows) => {
-                    focus = next;
-                    continue;
-                }
-                _ => continue,
-            },
-            Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
-                let Some((i, _)) = rows
-                    .iter()
-                    .find(|(_, r)| r.contains(Position::new(m.column, m.row)))
-                else {
-                    continue;
-                };
-                focus = *i;
-            }
-            _ => continue,
-        }
-        if focus == 0 {
-            *filter = [false; 2]
-        } else {
-            filter[focus - 1] = !filter[focus - 1]
+        let active = !t.footer_has_focus();
+        t.draw_with_hint(|f, width| selector.draw(f, color, active, width))?;
+        let event = t.page_input(selector.last_choice(), color)?;
+        if selector.handle(event).is_break() {
+            return Ok(());
         }
     }
 }

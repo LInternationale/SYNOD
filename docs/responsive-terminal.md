@@ -141,3 +141,147 @@ including docs passed, along with formatting and diff checks. Nightly measured
 100% branch coverage for the pending reader, compose and save state modules,
 59.30% for transport.rs, 5.56% for letter_editor.rs, 0% for live.rs and 41.27%
 overall. The separate terminal exercises are outside that coverage run.
+
+## 3. Finding and opening letters
+
+### Design v2, reviewed for implementation
+
+Use the existing borderless page, themed title and rule. Keep one physical row
+per item and the existing two-column status slot. Emphasize the focused subject
+and distinguish unread titles. Use quieter secondary text for the selected
+identity, position, unread count and correspondence. At wide sizes align sender
+and recipient, at intermediate widths show the most useful party, then give
+narrow screens to the title. Never wrap a subject into another hit target.
+Keep the four F-key actions on the penultimate row and help next to the live
+status on the last row. Show different empty views for local data, a personal
+filter, an inactive identity and a search with no matches.
+
+The live TUI reads the existing Board, Profile and DeliveryQueue snapshots.
+The bulletin owns row projection, search editing and rendering. Use the local
+roster with an ID fallback. Retain queue, draft and publication order. Keep
+draft references distinct from letter IDs. A queued letter keeps its ID when
+published. Display and activation use the same row kind, including editable
+failed drafts. Keep the public Bulletin, BoardRows, BoardScreen and BoardAction
+interfaces. The session and mail domain have no knowledge of search.
+
+Add an independent unread condition to the F3 selector. To and CC remain a
+union. Combine that union with unread and then the search text. Show the
+current scope, count and a preview of how many rows the selector admits. Hide
+drafts and outgoing deliveries for personal scopes. Searching is local to the
+current screen and never opens bodies or creates read receipts.
+
+Slash opens a one-line query under the separator with a distinct insertion
+cursor. Match words across the title and sender display name, case-insensitively.
+Enter opens the current result, Down or Tab moves to results without opening.
+Escape from editing restores the previous view. A retained query survives a
+round trip to a letter. Slash edits it and Escape from results clears it.
+Quick reply is available on a focused publication. Editing accepts literal r.
+Use stable IDs and a persistent viewport for refresh, arrows, Home, End,
+Page Up, Page Down, wheel and resizing. A primary click on a visible row
+activates exactly that row. Background refresh continues during sustained input.
+
+Test the public component on Ratatui buffers and exercise the real session in
+a PTY. Verify typed routing, search cancellation, retained selections, viewport
+offsets, Unicode display widths, status and action hit areas, focus, filters and
+refresh with a live remote. Repeat the suite and coverage checks.
+
+### Independent review
+
+* Index arithmetic across filtered queue, draft and published rows can open
+  the wrong copy. Represent each row with a source enum and activation target.
+  Deduplicate before filtering. Never infer a row kind from a title or mark.
+  Reconcile the screen by key before input as well as drawing.
+* A short query may change focus or accidentally trigger reply. Separate query
+  editing from the retained text, remember its original key and scroll position,
+  and route printable input to the field first. A query with no results cannot
+  activate a hidden row. A later identity change must clear the previous
+  identity's search and selection.
+* Sanitize control characters for the one-line projection only. Use grapheme
+  boundaries and terminal columns for truncation, deletion and the caret.
+  Reserve the right gutter before measuring subjects. Share visible bounds
+  for hit testing and scrolling. Ignore clicks on the rule, gutter and blank
+  space. Leave the page title, actions and footer in place while searching.
+* Repeated idle timeouts reset by every keystroke can starve the sync display.
+  Use a refresh deadline. Keep editor input, selection and any retained query
+  across each new snapshot. Navigation and filtering must never block behind
+  the session writer. A stale open should give feedback and allow a refresh.
+
+Approved for the current terminal-only scope. Search does not cover letter
+bodies or attachments. No new network endpoints, dependencies, history or
+serialized state.
+
+### Narrow display review, v3
+
+The 30-column buffer showed a partial second action against the next shortcut.
+Keep the twelve-column control width by displaying a horizontal window of
+complete actions, shifting it as focus moves. Below twelve columns allow the
+only visible action to use the available space. Keep every F-key working and
+preserve navigation through all actions. Measure the actual footer reservation
+before drawing the board. Fit complete hints in the remainder. Align address
+arrows on wide screens and preserve the position of the two status columns.
+
+Independent review found that a shifted action window could dispatch F1 for a
+visible F3, or make an off-screen button unreachable by arrow. Keep original
+indices on the rectangles, use explicit horizontal adjacency and test click,
+Tab, Shift+Tab, arrow and shortcut paths across the window boundary. Retain
+the existing shared status drawing for other screens. Test sizes below one
+action, during an active sync and with long actor names. The revision passes
+review and supersedes the original shared compression at narrow board widths.
+
+Use the same delivery snapshot for rows and status during each bulletin refresh.
+This removes a second queue read and per-key status requests. Keep the refresh
+deadline so the footer still updates under sustained typing. Queue inspection
+continues to request fresh state through its existing connection. Review
+confirms this holds only presentation data until the next frame deadline and
+retains the session as the sole owner of delivery state.
+
+### Input and selector review, v4
+
+Search accepts paste events, but the live terminal did not request bracketed
+paste. A pasted line ending could open a result. Enable bracketed paste while
+the bulletin owns the terminal. Keep it across refreshes and release it on
+every transition away from the board, including interruption. A complete
+paste edits only an active search and sanitizes line breaks. Unsupported
+terminals keep their normal input behavior. Keep all other pages unchanged.
+
+Move the F3 selector's rendering and input into the bulletin alongside the
+filter. It uses the same snapshot and query for all option counts, immediate
+application and a common set of rectangles for focus and clicks. The terminal
+loop owns input, status and the queue. Test the page without a real TTY,
+including short heights, a narrow status reservation, toggling on the last
+row and a search with zero matches.
+
+Independent review identified two lifecycle paths to protect. A refresh while
+pasting must not switch paste modes. Use a single owned guard across refreshes,
+with cleanup before opening a different page and during error unwinding. The
+task footer can take focus without the selector moving. Suppress the active
+highlight when the footer is focused. Keep filter state in the existing loop
+so a page return cannot lose it. The preview describes the current local
+snapshot and the next refresh can include new arrivals. Approved with these
+constraints. Verify entry, search, multiline paste, normal exit and Ctrl+C
+on a PTY in addition to the automated suite.
+
+### Implementation review
+
+| Requirement | Implementation and evidence |
+| --- | --- |
+| Local list and activation | `bulletin/rows.rs` uses the roster, delivery states and stable IDs. Tests cover a draft and publication sharing a title, a failed delivery, a draft already in the queue, the publishing transition, missing names and a self-addressed letter. |
+| Search without reading | `bulletin/search.rs` edits grapheme clusters. `bulletin.rs` separates a retained query from an edit and restores the previous selection on cancel. `tests/bulletin.rs` covers case, literal r, multiline paste, excluded body text, empty results and returning from a letter. |
+| Consistent scopes | `bulletin/selector.rs` shares the list matcher. Buffer tests verify a query-aware count, mouse targeting after scrolling, the unread checkbox and suspended focus. `live.rs` resets local choices on an identity change. |
+| Layout and controls | `bulletin/view.rs` shares list, gutter and action bounds between drawing and input. Tests exercise a zero-size canvas, double-width text, clipped names, address alignment, narrow F-key windows, click targets, keyboard paging, wheel movement and resize. |
+| Responsiveness | `live.rs` shares one queue snapshot per refresh and polls even on an expired deadline before refreshing again. An isolated live HTTPS run tested search, multiline paste, the reader, an empty unread view, the filtered count and clearing a retained query. The terminal restored paste mode on page changes and Ctrl+C. |
+
+With this build the first synchronization took 4.608 s and a restart took
+4.567 s, with two network Git calls each. The restart painted in 53 ms.
+Opening a cached letter took 4 ms, returning took 2 ms and applying the
+unread filter took 5 ms. These independent samples include network variance.
+The two blocked-fetch composer exercises still passed. No remote team writes
+were needed for the live board checks.
+
+All 74 workspace tests including seven documentation tests passed. Formatting,
+diff checks and Clippy completed. Clippy reported 17 existing warnings outside
+the bulletin. Nightly branch coverage reached 96.88% for bulletin.rs, 96.23%
+for its view, 100% for rows, search and selector, 90.48% for tui/mod.rs and
+47.64% overall. The live terminal loop remains outside the automated coverage
+run (0% in live.rs). Its PTY checks are separate. The implementation follows
+the reviewed scope through v4 with no interface or dependency changes.

@@ -1,18 +1,24 @@
 //! Combined draft and publication list with board actions.
+mod rows;
+mod search;
+#[cfg(unix)]
+mod selector;
+mod view;
 
-use super::{BoardScreen, LetterView};
-use crossterm::event::{Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
+use super::{BoardScreen, LetterView, preferences::ThemeColor};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Position, Rect},
-    widgets::Paragraph,
+    layout::{Position, Rect},
 };
-
-/// A draft copy from the session's active identity.
-pub struct DraftView<'a> {
-    pub reference: &'a str,
-    pub title: &'a str,
-}
+use rows::Choice;
+pub(super) use rows::Filter;
+pub use rows::{BoardRows, DraftView};
+use rows::{Kind, Row};
+#[cfg(unix)]
+pub(super) use selector::Selector;
 
 /// A transition requested by the bulletin board.
 #[derive(Debug, PartialEq, Eq)]
@@ -28,205 +34,326 @@ pub enum BoardAction<'a> {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Focus {
+enum Control {
     #[default]
     List,
     Compose,
-    Preferences,
     Workspace,
     Filter,
+    Preferences,
 }
 
-impl Focus {
-    fn move_focus(self, code: KeyCode, reply: bool, area: Rect) -> Option<Self> {
-        let order = [
-            Self::List,
-            Self::Compose,
-            Self::Workspace,
-            Self::Filter,
-            Self::Preferences,
-        ];
-        let index = order.iter().position(|v| *v == self)?;
-        {
-            let (list, buttons) = layout(area, reply);
-            let controls = std::iter::once(list)
-                .chain(buttons.iter().copied())
-                .enumerate()
-                .collect::<Vec<_>>();
-            super::focus_step(code, index, controls.len(), &controls)
-        }
-        .map(|i| order[i])
-    }
+const BUTTONS: [(Control, &str); 4] = [
+    (Control::Compose, "写信"),
+    (Control::Workspace, "工作区"),
+    (Control::Filter, "筛选"),
+    (Control::Preferences, "偏好"),
+];
 
-    fn action(self, _selected: Option<&str>) -> Option<BoardAction<'static>> {
+impl Control {
+    fn action(self) -> Option<BoardAction<'static>> {
         match self {
-            Self::Filter => Some(BoardAction::Filter),
             Self::List => None,
             Self::Compose => Some(BoardAction::Compose),
-            Self::Preferences => Some(BoardAction::Preferences),
             Self::Workspace => Some(BoardAction::Workspace),
+            Self::Filter => Some(BoardAction::Filter),
+            Self::Preferences => Some(BoardAction::Preferences),
         }
     }
 }
 
-const BUTTONS: [(Focus, &str); 4] = [
-    (Focus::Compose, "写信"),
-    (Focus::Workspace, "工作区"),
-    (Focus::Filter, "筛选"),
-    (Focus::Preferences, "偏好"),
-];
-fn layout(area: Rect, _reply: bool) -> (Rect, Vec<Rect>) {
-    let [list, bar, _] = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(super::action_height(area.width, 4)),
-        Constraint::Length(1),
-    ])
-    .areas(area);
-    (list, super::action_cells(bar, 4))
+struct Editing {
+    input: search::Input,
+    original: Option<String>,
+    offset: usize,
 }
 
-/// Session snapshot projected into display rows. Keys are isolated by source.
-pub struct BoardRows<'a> {
-    drafts: &'a [DraftView<'a>],
-    rows: Vec<(String, String, &'a str)>,
-    queued: usize,
+enum Focus {
+    Browse(Control),
+    Search(Editing),
 }
 
-impl<'a> BoardRows<'a> {
-    pub fn new(drafts: &'a [DraftView<'a>], published: &[LetterView<'a>]) -> Self {
-        let rows = drafts
-            .iter()
-            .map(|d| {
-                (
-                    format!("draft:{}", d.reference),
-                    format!("# {}", d.title),
-                    "",
-                )
-            })
-            .chain(
-                published
-                    .iter()
-                    .map(|l| (format!("letter:{}", l.id), l.title.into(), l.body)),
-            )
-            .collect();
-        Self {
-            drafts,
-            rows,
-            queued: 0,
-        }
+impl Default for Focus {
+    fn default() -> Self {
+        Self::Browse(Control::List)
+    }
+}
+
+struct Results<'s, 'a> {
+    items: Vec<&'s Row<'a>>,
+    views: Vec<LetterView<'s>>,
+    selected: Option<usize>,
+    layout: view::Layout,
+}
+
+impl<'s, 'a> Results<'s, 'a> {
+    fn current(&self) -> Option<&'s Row<'a>> {
+        self.selected.map(|i| self.items[i])
     }
 
-    pub(super) fn queued(
-        mut self,
-        queue: &[&crate::session::protocol::DeliveryRow],
-        spinner: &str,
-    ) -> Self {
-        use crate::session::protocol::DeliveryState;
-        let mut prefix = Vec::new();
-        for job in queue {
-            let key = format!("letter:{}", job.letter);
-            if self.rows.iter().any(|r| r.0 == key) {
-                continue;
-            }
-            prefix.push((
-                key,
-                format!(
-                    "{} {}",
-                    if matches!(job.state, DeliveryState::Failed(..)) {
-                        "!"
-                    } else {
-                        spinner
-                    },
-                    job.title
-                ),
-                "",
-            ));
-        }
-        self.queued = prefix.len();
-        prefix.append(&mut self.rows);
-        self.rows = prefix;
-        self
-    }
-    fn views(&self) -> Vec<LetterView<'_>> {
-        self.rows
-            .iter()
-            .map(|(id, title, body)| LetterView { id, title, body })
-            .collect()
+    fn maximum(&self) -> usize {
+        self.items
+            .len()
+            .saturating_sub(usize::from(self.layout.list.height.max(1)))
     }
 }
 
 /// Bulletin board with keyboard focus and mouse hit testing.
+///
+/// ```
+/// use synod::tui::{LetterView, bulletin::{BoardAction, BoardRows, Bulletin}};
+/// use crossterm::event::{Event, KeyCode};
+/// use ratatui::layout::Rect;
+/// let rows = BoardRows::new(&[], &[LetterView { id: "x", title: "Plot", body: "" }]);
+/// let mut board = Bulletin::default();
+/// let area = Rect::new(0, 0, 64, 12);
+/// for ch in "/plot".chars() {
+///     board.handle(Event::Key(KeyCode::Char(ch).into()), area, &rows);
+/// }
+/// assert_eq!(board.handle(Event::Key(KeyCode::Enter.into()), area, &rows),
+///            Some(BoardAction::Read("x".into())));
+/// ```
 #[derive(Default)]
 pub struct Bulletin {
     screen: BoardScreen,
     focus: Focus,
+    query: String,
+    offset: usize,
+    first_button: usize,
 }
 
 impl Bulletin {
     pub(super) fn last_action(&self) -> bool {
-        self.focus == Focus::Preferences
+        matches!(self.focus, Focus::Browse(Control::Preferences))
     }
+
+    /// Return from the reader with the current query and selection.
     pub fn return_to_list(&mut self) {
         if let BoardScreen::Detail(id) = &self.screen {
             self.screen = BoardScreen::Board(id.clone());
         }
+        self.focus = Focus::Browse(Control::List);
     }
-    fn selected_letter(&self) -> Option<&str> {
-        match &self.screen {
-            BoardScreen::Board(key) => key.strip_prefix("letter:"),
-            _ => None,
+
+    pub(super) fn query(&self) -> &str {
+        match &self.focus {
+            Focus::Search(edit) => edit.input.text(),
+            Focus::Browse(_) => &self.query,
         }
     }
+
+    fn search(&mut self) {
+        if !matches!(self.focus, Focus::Search(_)) {
+            self.focus = Focus::Search(Editing {
+                input: search::Input::new(&self.query),
+                original: match &self.screen {
+                    BoardScreen::Board(id) => Some(id.clone()),
+                    _ => None,
+                },
+                offset: self.offset,
+            });
+        }
+    }
+
+    fn browse(&mut self, target: Control) {
+        if let Focus::Search(edit) = std::mem::replace(&mut self.focus, Focus::Browse(target)) {
+            self.query = edit.input.text().trim().to_owned();
+        }
+    }
+
+    fn escape(&mut self) {
+        match std::mem::take(&mut self.focus) {
+            Focus::Search(edit) => {
+                self.screen = edit.original.map_or(BoardScreen::Empty, BoardScreen::Board);
+                self.offset = edit.offset;
+            }
+            other if self.query.is_empty() => self.focus = other,
+            _ => self.query.clear(),
+        }
+    }
+
+    fn button_index(&self) -> Option<usize> {
+        BUTTONS
+            .iter()
+            .position(|(button, _)| matches!(self.focus, Focus::Browse(c) if *button == c))
+    }
+
+    fn reconcile<'s, 'a>(&mut self, rows: &'s BoardRows<'a>, area: Rect) -> Results<'s, 'a> {
+        let items = rows.matching(self.query());
+        let views: Vec<_> = items.iter().map(|row| row.view()).collect();
+        self.screen.refresh(&views);
+        let selected = self.screen.position(&views);
+        let field = matches!(self.focus, Focus::Search(_)) || !self.query.is_empty();
+        let layout = view::Layout::new(
+            area,
+            field,
+            items.len(),
+            self.button_index(),
+            &mut self.first_button,
+        );
+        let results = Results {
+            items,
+            views,
+            selected,
+            layout,
+        };
+        let i = selected.unwrap_or_default();
+        let last = usize::from(results.layout.list.height.saturating_sub(1));
+        self.offset = self
+            .offset
+            .min(i)
+            .max(i.saturating_sub(last))
+            .min(results.maximum());
+        results
+    }
+
     pub fn render(&mut self, frame: &mut Frame<'_>, rows: &BoardRows<'_>) {
-        self.render_with_theme(frame, rows, super::preferences::ThemeColor::default());
+        self.render_with_theme(frame, rows, ThemeColor::default());
     }
 
     pub fn render_with_theme(
         &mut self,
         frame: &mut Frame<'_>,
         rows: &BoardRows<'_>,
-        color: super::preferences::ThemeColor,
+        color: ThemeColor,
     ) {
-        let views = rows.views();
-        self.screen.refresh(&views);
+        self.draw(frame, rows, color, true, frame.area().width);
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        frame: &mut Frame<'_>,
+        rows: &BoardRows<'_>,
+        color: ThemeColor,
+        active: bool,
+        hint_width: u16,
+    ) {
+        let mut results = self.reconcile(rows, frame.area());
+        results.layout.hint.width = results.layout.hint.width.min(hint_width);
         if matches!(self.screen, BoardScreen::Detail(_)) {
             self.screen
-                .render_area(frame, frame.area(), &views, color, true);
+                .render_area(frame, frame.area(), &results.views, color, true);
+        } else {
+            self.draw_board(frame, rows, &results, color, active);
+        }
+    }
+
+    fn open<'a>(&mut self, row: &Row<'a>) -> BoardAction<'a> {
+        self.browse(Control::List);
+        self.screen = if matches!(row.kind, Kind::Published(_)) {
+            BoardScreen::Detail(row.key.clone())
+        } else {
+            BoardScreen::Board(row.key.clone())
+        };
+        match &row.kind {
+            Kind::Draft(reference) | Kind::Failed(reference) => BoardAction::OpenDraft(reference),
+            Kind::Sending { id, .. } => BoardAction::Queued((*id).into()),
+            Kind::Published(mail) => BoardAction::Read(mail.id.into()),
+        }
+    }
+
+    fn select(&mut self, results: &Results<'_, '_>, index: usize) {
+        if let Some(row) = results
+            .items
+            .get(index.min(results.items.len().saturating_sub(1)))
+        {
+            self.browse(Control::List);
+            self.screen = BoardScreen::Board(row.key.clone());
+        }
+    }
+
+    fn step_focus(&mut self, code: KeyCode, layout: &view::Layout) {
+        if let Some(index) = self.button_index()
+            && matches!(code, KeyCode::Left | KeyCode::Right)
+        {
+            let next = if code == KeyCode::Left {
+                index.saturating_sub(1)
+            } else {
+                (index + 1).min(BUTTONS.len() - 1)
+            };
+            self.browse(BUTTONS[next].0);
             return;
         }
-        let (list, buttons) = layout(frame.area(), self.selected_letter().is_some());
-        self.screen
-            .render_area(frame, list, &views, color, self.focus == Focus::List);
-        for ((focus, label), area) in BUTTONS.into_iter().zip(buttons.iter().copied()) {
-            let ordinal = BUTTONS
-                .iter()
-                .position(|b| b.0 == focus)
-                .unwrap_or_default()
-                + 1;
-            let widget = Paragraph::new(format!("F{ordinal} {label}")).centered();
-            let widget = if focus == self.focus {
-                widget.style(color.highlight())
-            } else {
-                widget
-            };
-            frame.render_widget(widget, area);
-        }
-        let pending = self
-            .screen
-            .position(&views)
-            .is_some_and(|index| index < rows.queued);
-        let hint = match self.focus {
-            Focus::List if pending => "enter · 查看",
-            Focus::List if self.selected_letter().is_some() => "enter · 查看信件    r · 快速回复",
-            Focus::List if !views.is_empty() => "enter · 编辑草稿",
-            Focus::List => "",
-            _ => "enter · 打开",
+        let current = match self.focus {
+            Focus::Search(_) => None,
+            Focus::Browse(control) => Some(control),
         };
-        let area = frame.area();
-        frame.render_widget(
-            Paragraph::new(hint),
-            Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
+        let mut controls = Vec::new();
+        if matches!(self.focus, Focus::Search(_)) || !self.query.is_empty() {
+            controls.push((None, layout.field));
+        }
+        controls.push((Some(Control::List), layout.list));
+        controls.extend(
+            BUTTONS
+                .iter()
+                .zip(&layout.buttons)
+                .map(|((c, _), rect)| (Some(*c), *rect)),
         );
+        let Some(index) = controls.iter().position(|(c, _)| *c == current) else {
+            return;
+        };
+        let bounds: Vec<_> = controls.iter().map(|(_, rect)| *rect).enumerate().collect();
+        if let Some(i) = super::focus_step(code, index, controls.len(), &bounds) {
+            match controls[i].0 {
+                Some(control) => self.browse(control),
+                None => self.search(),
+            }
+        }
+    }
+
+    fn key<'a>(&mut self, key: KeyEvent, results: &Results<'_, 'a>) -> Option<BoardAction<'a>> {
+        if let Some(i) = super::shortcut(key, BUTTONS.len(), false) {
+            self.browse(BUTTONS[i].0);
+            return BUTTONS[i].0.action();
+        }
+        let code = key.code;
+        if code == KeyCode::Esc {
+            self.escape();
+            return None;
+        }
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
+        if let Focus::Search(edit) = &mut self.focus {
+            match code {
+                KeyCode::Enter => return Some(self.open(results.current()?)),
+                KeyCode::Tab | KeyCode::Down => self.browse(Control::List),
+                KeyCode::BackTab => self.step_focus(code, &results.layout),
+                _ => edit.input.key(key),
+            }
+            return None;
+        }
+        if code == KeyCode::Char('/') && plain {
+            self.search();
+            return None;
+        }
+        if let Focus::Browse(control) = self.focus
+            && control != Control::List
+        {
+            if code == KeyCode::Enter {
+                return control.action();
+            }
+            self.step_focus(code, &results.layout);
+            return None;
+        }
+        let index = results.selected.unwrap_or_default();
+        let page = usize::from(results.layout.list.height.max(1));
+        match code {
+            KeyCode::Enter => return Some(self.open(results.current()?)),
+            KeyCode::Char('r') if plain => {
+                if let Kind::Published(mail) = &results.current()?.kind {
+                    return Some(BoardAction::QuickReply(mail.id.into()));
+                }
+            }
+            KeyCode::Home => self.select(results, 0),
+            KeyCode::End => self.select(results, results.items.len()),
+            KeyCode::PageUp => self.select(results, index.saturating_sub(page)),
+            KeyCode::PageDown => self.select(results, index + page),
+            KeyCode::Up if index > 0 => self.select(results, index - 1),
+            KeyCode::Down if index + 1 < results.items.len() => self.select(results, index + 1),
+            _ => self.step_focus(code, &results.layout),
+        }
+        None
     }
 
     pub fn handle<'a>(
@@ -235,83 +362,47 @@ impl Bulletin {
         area: Rect,
         rows: &BoardRows<'a>,
     ) -> Option<BoardAction<'a>> {
-        let views = rows.views();
-        self.screen.refresh(&views);
+        let results = self.reconcile(rows, area);
+        if matches!(self.screen, BoardScreen::Detail(_)) {
+            if let Event::Key(key) = event
+                && key.kind == KeyEventKind::Press
+            {
+                self.screen.navigate(key.code, &results.views);
+            }
+            return None;
+        }
         match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => {
-                if !matches!(self.screen, BoardScreen::Detail(_)) {
-                    if let Some(i) = super::shortcut(key, 4, false) {
-                        self.focus = BUTTONS[i].0;
-                        return self.focus.action(self.selected_letter());
-                    }
-                    if self.focus == Focus::List
-                        && key.code == KeyCode::Char('r')
-                        && !self
-                            .screen
-                            .position(&views)
-                            .is_some_and(|i| i < rows.queued)
-                    {
-                        return self
-                            .selected_letter()
-                            .map(|id| BoardAction::QuickReply(id.into()));
-                    }
-                }
-                if matches!(self.screen, BoardScreen::Detail(_)) {
-                    self.screen.navigate(key.code, &views);
-                } else if self.focus == Focus::List
-                    && self.screen.position(&views).is_some_and(|index| {
-                        (key.code == KeyCode::Up && index > 0)
-                            || (key.code == KeyCode::Down && index + 1 < views.len())
-                    })
-                {
-                    self.screen.navigate(key.code, &views);
-                } else if let Some(next) =
-                    self.focus
-                        .move_focus(key.code, self.selected_letter().is_some(), area)
-                {
-                    self.focus = next;
-                } else if key.code == KeyCode::Enter && self.focus != Focus::List {
-                    return self.focus.action(self.selected_letter());
-                } else if self.focus == Focus::List {
-                    if key.code == KeyCode::Enter {
-                        if self
-                            .screen
-                            .position(&views)
-                            .is_some_and(|i| i < rows.queued)
-                        {
-                            return Some(BoardAction::Queued(self.selected_letter()?.to_owned()));
-                        }
-                        if let Some(draft) = self
-                            .screen
-                            .position(&views)
-                            .and_then(|i| rows.drafts.get(i.checked_sub(rows.queued)?))
-                        {
-                            return Some(BoardAction::OpenDraft(draft.reference));
-                        }
-                    }
-                    self.screen.navigate(key.code, &views);
-                    if key.code == KeyCode::Enter
-                        && let BoardScreen::Detail(key) = &self.screen
-                        && let Some(id) = key.strip_prefix("letter:")
-                    {
-                        return Some(BoardAction::Read(id.into()));
-                    }
+            Event::Key(key) if key.kind == KeyEventKind::Press => return self.key(key, &results),
+            Event::Paste(text) => {
+                if let Focus::Search(edit) = &mut self.focus {
+                    edit.input.insert(&text);
                 }
             }
-            Event::Mouse(mouse)
-                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                    && !matches!(self.screen, BoardScreen::Detail(_)) =>
-            {
+            Event::Mouse(mouse) => {
                 let point = Position::new(mouse.column, mouse.row);
-                let (list, buttons) = layout(area, self.selected_letter().is_some());
-                if list.contains(point) {
-                    self.focus = Focus::List;
-                }
-                for ((focus, _), button) in BUTTONS.into_iter().zip(buttons.iter().copied()) {
-                    if button.contains(point) {
-                        self.focus = focus;
-                        return focus.action(self.selected_letter());
+                let layout = &results.layout;
+                let i = results.selected.unwrap_or_default();
+                match mouse.kind {
+                    MouseEventKind::ScrollUp if layout.list.contains(point) => {
+                        self.select(&results, i.saturating_sub(3))
                     }
+                    MouseEventKind::ScrollDown if layout.list.contains(point) => {
+                        self.select(&results, i + 3)
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if layout.field.contains(point) {
+                            self.search();
+                        } else if layout.list.contains(point) {
+                            let index = self.offset + usize::from(point.y - layout.list.y);
+                            return Some(self.open(results.items.get(index)?));
+                        } else if let Some(index) =
+                            layout.buttons.iter().position(|r| r.contains(point))
+                        {
+                            self.browse(BUTTONS[index].0);
+                            return BUTTONS[index].0.action();
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}

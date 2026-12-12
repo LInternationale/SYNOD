@@ -267,7 +267,6 @@ fn action_cells(area: ratatui::layout::Rect, count: usize) -> Vec<ratatui::layou
 #[cfg(unix)]
 mod settings_tabs;
 
-#[cfg(unix)]
 fn scroll_gutter(
     frame: &mut Frame<'_>,
     area: ratatui::layout::Rect,
