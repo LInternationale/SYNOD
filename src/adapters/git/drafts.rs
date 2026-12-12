@@ -12,6 +12,7 @@ use std::{
 
 mod discovery;
 mod preparation;
+mod recovery;
 use preparation::tip;
 
 fn safe(s: &str) -> bool {
@@ -284,7 +285,12 @@ fn prepare_or_publish(
             }
         }
         if observed != expected {
-            continue;
+            let Some(parent) = original.filter(|_| copy == primary) else {
+                continue;
+            };
+            if recovery::resolve(&dir, s, parent, &main, observed)? == recovery::Destination::Fork {
+                continue;
+            }
         }
         let base = original.map(|c| c.revision.as_str()).unwrap_or(&main);
         if git(&dir, &["cat-file", "-e", base]).is_err() {
@@ -394,6 +400,134 @@ mod tests {
         }
     }
 
+    fn interrupted(
+        root: &Path,
+        team: &NewTeam,
+        remote: &str,
+        op: &FrozenSend,
+    ) -> io::Result<CloudDraft> {
+        let mut receipt = None;
+        let result = save_observed(root, team, remote, op, &mut |draft| {
+            receipt = Some(draft);
+            Err(io::ErrorKind::ConnectionAborted.into())
+        });
+        assert_eq!(
+            result.err().map(|err| err.kind()),
+            Some(io::ErrorKind::ConnectionAborted)
+        );
+        receipt.ok_or_else(|| io::Error::other("Expected a local commit"))
+    }
+
+    #[test]
+    fn unpublished_versions_fast_forward_the_same_observed_copy() -> io::Result<()> {
+        let (root, team, remote) = fixture("draft-chain")?;
+        let first = save(&root, &team, &remote, &edit("1-1", &team, None))?;
+        let second = interrupted(&root, &team, &remote, &edit("2-1", &team, Some(first)))?;
+        let mut third = edit("3-1", &team, Some(second));
+        third.draft.attachments.push(Attachment {
+            filename: "report".into(),
+            bytes: vec![1, 2],
+        });
+        let parent = interrupted(&root, &team, &remote, &third)?;
+        let last = edit("4-1", &team, Some(parent.clone()));
+        let saved = save(&root, &team, &remote, &last)?;
+        assert_eq!(saved.copy, "primary");
+        assert_eq!(save(&root, &team, &remote, &last)?, saved);
+        let prior = decode(git(
+            Path::new(&remote),
+            &["rev-parse", &format!("{}^", saved.revision)],
+        )?)?;
+        assert_eq!(prior.trim(), parent.revision);
+        let (drafts, _) = discover(&root, &team, &remote, ACTOR)?;
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].body, "4-1");
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn another_device_advancing_during_an_outage_preserves_both_edits() -> io::Result<()> {
+        let (root, team, remote) = fixture("draft-offline-race")?;
+        let first = save(&root, &team, &remote, &edit("1-1", &team, None))?;
+        let pending = interrupted(
+            &root,
+            &team,
+            &remote,
+            &edit("2-1", &team, Some(first.clone())),
+        )?;
+        save(
+            &root.join("other"),
+            &team,
+            &remote,
+            &edit("3-1", &team, Some(first)),
+        )?;
+        let last = edit("4-1", &team, Some(pending));
+        let fork = save(&root, &team, &remote, &last)?;
+        assert_eq!(fork.copy, "copy-4-1");
+        assert_eq!(save(&root, &team, &remote, &last)?, fork);
+        let (drafts, _) = discover(&root, &team, &remote, ACTOR)?;
+        let mut bodies: Vec<_> = drafts.iter().map(|d| d.body.as_str()).collect();
+        bodies.sort_unstable();
+        assert_eq!(bodies, ["3-1", "4-1"]);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn sending_after_an_interrupted_first_push_keeps_the_exact_parent() -> io::Result<()> {
+        use crate::adapters::git::operations::send_letter;
+        let (root, team, remote) = fixture("draft-offline-send")?;
+        let first = interrupted(&root, &team, &remote, &edit("1-1", &team, None))?;
+        let mut intent = edit("2-1", &team, Some(first.clone()));
+        intent.draft.to = "member-chen".into();
+        send_letter(&root, &team, &remote, &intent)?;
+        let parent = decode(git(Path::new(&remote), &["rev-parse", "main^2^"])?)?;
+        assert_eq!(parent.trim(), first.revision);
+        let (_, published) = published_snapshot(&root, &team, &remote)?;
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].body, "2-1");
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn wrong_local_copy_cannot_be_used_as_a_parent_even_after_import() -> io::Result<()> {
+        let (root, team, remote) = fixture("draft-offline-retry")?;
+        let first = interrupted(&root, &team, &remote, &edit("1-1", &team, None))?;
+        let mut other = edit("2-2", &team, Some(first.clone()));
+        other.actor = "member-bob".into();
+        assert!(save(&root, &team, &remote, &other).is_err());
+        for (key, cloud) in [
+            (
+                "2-3",
+                CloudDraft {
+                    letter: "another".into(),
+                    ..first.clone()
+                },
+            ),
+            (
+                "2-4",
+                CloudDraft {
+                    revision: "f".repeat(40),
+                    ..first.clone()
+                },
+            ),
+        ] {
+            assert!(save(&root, &team, &remote, &edit(key, &team, Some(cloud))).is_err());
+        }
+        let next = edit(
+            "2-1",
+            &team,
+            Some(CloudDraft {
+                copy: "other-copy".into(),
+                ..first
+            }),
+        );
+        for _ in 0..2 {
+            let result = save(&root, &team, &remote, &next);
+            assert!(result.is_err());
+        }
+        assert!(discover(&root, &team, &remote, ACTOR)?.0.is_empty());
+        fs::remove_dir_all(root)
+    }
+
     #[test]
     fn a_concurrent_push_after_the_receipt_preserves_both_versions() -> io::Result<()> {
         let (root, team, remote) = fixture("draft-race")?;
@@ -415,6 +549,32 @@ mod tests {
         let mut bodies: Vec<_> = drafts.iter().map(|d| d.body.as_str()).collect();
         bodies.sort_unstable();
         assert_eq!(bodies, ["2-1", "3-1"]);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn occupied_conflict_destination_keeps_both_remote_refs_unchanged() -> io::Result<()> {
+        let (root, team, remote) = fixture("draft-occupied")?;
+        let first = save(&root, &team, &remote, &edit("1-1", &team, None))?;
+        let primary = save(
+            &root,
+            &team,
+            &remote,
+            &edit("2-1", &team, Some(first.clone())),
+        )?;
+        let reserved = branch(ACTOR, &first.letter, "copy-3-1");
+        git(
+            Path::new(&remote),
+            &["update-ref", &reserved, &first.revision],
+        )?;
+        let pending = edit("3-1", &team, Some(first.clone()));
+        let error = save(&root, &team, &remote, &pending)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(error.as_deref(), Some("Conflicting cloud draft revisions"));
+        assert_eq!(tip(&root, &remote, &reserved)?, Some(first.revision));
+        let current = branch(ACTOR, &primary.letter, &primary.copy);
+        assert_eq!(tip(&root, &remote, &current)?, Some(primary.revision));
         fs::remove_dir_all(root)
     }
 

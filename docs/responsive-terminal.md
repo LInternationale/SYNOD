@@ -365,3 +365,85 @@ both before and after this change. A later F1 can depend on a local parent
 commit which never reached the remote. On restart, the latest text was
 available locally but the pending save could not publish. Address this in
 the next reviewed step.
+
+## 5. Recovering a save that depends on an unpublished parent
+
+### Design v2, reviewed for implementation
+
+In two isolated terminal exercises with a local bare team, the server rejected
+the first draft push and a subsequent F1 was already queued. The last edit
+and its frozen pending intent survived shutdown. The intent named an exact
+parent commit from an earlier local receipt. On restart the remote did not
+have that object, so the client could not publish the latest edit. The first
+commit was still available in the earlier operation's isolated Git directory.
+
+Keep the session's existing local receipt, pending file format, operation
+keys and worker ordering. Resolve this case in the draft adapter. When a
+save expects a different parent from the observed draft and content is not
+already identical, distinguish an ordinary outdated edit from an unpublished
+chain. Look for a missing parent in the team's existing isolated save
+directories. Use only exact object IDs. Preserve the remote fallback when
+the object is not available locally. Use the same logic for the draft parent
+of a send. No new durable records, environment options or remote refs.
+
+Inspect ancestry relative to the freshly observed main and draft. A remote
+advance still requires a conflict copy. A chain of valid local saves extending
+the observed draft can fast-forward it. An absent destination keeps the
+existing deterministic conflict-copy policy. Normal push and post-push
+confirmation remain unchanged. Reject any untrusted lineage before making
+a candidate or publishing. Exercise offline saves with a restart, a published
+parent, a remote advance during the outage, idempotent retries, and invalid
+metadata, paths and parent sets. Reopen both previously failing directories
+without altering their pending files. Repeat workspace and branch checks.
+
+### Independent review
+
+* An object ID proves content identity only. Limit local lookup to real
+  save-operation directories under the current team's worktrees, each with
+  its own ordinary Git directory. Use Git through the existing operations
+  helper and a local absolute path. Do not trust a folder name or a working
+  file as a revision. Avoid scanning on a cache hit or an ordinary save.
+* An imported object can survive a failed attempt. On any parent mismatch
+  check the whole chain outside the freshly advertised histories even when
+  the parent object is already present. Require a linear sequence, exactly
+  one parent per commit, a decoded draft operation for this team, actor and
+  letter, the expected copy at the tip, and changes confined to the letter
+  envelope, body and attachments. Exclude merges and unrelated histories.
+  Check the draft envelope with the existing loader. Never publish on a
+  verification error.
+* An empty difference in ancestry usually means someone else advanced the
+  draft. Do not confuse it with an outstanding local fast-forward. Only
+  advance in place when an actual validated chain ends exactly at the
+  observed destination. In all other cases keep the existing fork policy.
+  The destination can still advance before push. Normal Git fast-forward
+  checks and replay of an already uploaded identical fork remain essential.
+* The adapter's decision applies before constructing the Git candidate and
+  cannot itself publish, change main, or replace session data. An absent
+  local base must still allow the existing remote fallback. Verify both
+  client restarts, also exercise a pending send, and test failures on retry.
+
+Approved. The recovery path adds no new storage, credentials or transport
+permissions. The prior verified main and team protocol stay unchanged.
+
+The first coverage pass exposed a test fixture race. A nonblocking read can
+still report WouldBlock just after dropping a socket while other tests spawn
+Git processes. Explicitly close the fixture's write half before checking EOF.
+Check the specific error kinds for incomplete, malformed and failed replies.
+Review confirms no production timeout, retry, framing or socket mode changes
+are necessary. Retain the separate exercise with a live partial writer.
+
+### Implementation review
+
+| Requirement | Implementation and evidence |
+| --- | --- |
+| Restore older pending edits | `drafts/recovery.rs` looks for a missing parent commit in isolated Git repositories under the team. Opening the two failing PTY fixtures unchanged published one draft each, preserved both versions in Git, cleared the pending file and left main alone. A fresh failure and restart also succeeded. |
+| Preserve authority | The adapter checks the new chain, commit metadata, regular file modes, exact paths and the existing envelope. Tests reject roots, merges, discontinuities, other authors, different letters and copies, missing parents, links and unrelated paths. The wrong-copy retry still fails after import. |
+| Respect other devices | `drafts.rs` permits an in-place update only for a verified chain anchored at the observed tip. Bare repository tests cover two interrupted saves with attachments, a competing update, an occupied fork, idempotent retry and sending after an interrupted first push. |
+| Deterministic socket test | `transport/pending.rs` now signals shutdown of the fixture writer. Both socket tests passed in 50 repeated test processes alongside other process starts. |
+
+All 92 offline tests including docs and the subsequent nightly coverage run
+passed. Branch coverage reached 94% for recovery.rs, 90.79% for drafts.rs,
+100% for pending.rs and 50.17% overall. Formatting and diff checks passed.
+Clippy completed with the previous warnings. The adapter matches the reviewed
+design. Recovery needs the earlier Git object to remain available on the
+device or remote. It cannot reconstruct a deleted commit from newer text.

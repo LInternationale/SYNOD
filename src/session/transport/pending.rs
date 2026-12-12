@@ -76,16 +76,19 @@ mod tests {
             pending.decode(Err(reset.into())).err().map(|e| e.kind()),
             Some(reset)
         );
-        for bytes in [
-            b"".as_slice(),
-            b"\"Ready\"",
-            b"bad\n",
-            b"{\"Failure\":\"failed\"}\n",
+        for (bytes, expected) in [
+            (b"".as_slice(), io::ErrorKind::UnexpectedEof),
+            (b"\"Ready\"", io::ErrorKind::UnexpectedEof),
+            (b"bad\n", io::ErrorKind::InvalidData),
+            (b"{\"Failure\":\"failed\"}\n", io::ErrorKind::Other),
         ] {
             let (mut pending, mut host) = pair()?;
             host.write_all(bytes)?;
-            drop(host);
-            assert!(pending.try_receive().is_err());
+            host.shutdown(std::net::Shutdown::Write)?;
+            assert_eq!(
+                pending.try_receive().err().map(|e| e.kind()),
+                Some(expected)
+            );
         }
         Ok(())
     }
