@@ -447,3 +447,62 @@ passed. Branch coverage reached 94% for recovery.rs, 90.79% for drafts.rs,
 Clippy completed with the previous warnings. The adapter matches the reviewed
 design. Recovery needs the earlier Git object to remain available on the
 device or remote. It cannot reconstruct a deleted commit from newer text.
+
+## 6. Protecting an explicit save on terminal exit
+
+### Design v2, reviewed for implementation
+
+With the writer deliberately paused, Ctrl+C after repeated F1 requests closed
+the terminal before the latest snapshot reached the session. Only the first
+title was present after releasing the writer. Protect this interval without
+preventing a forced exit if the network remains unavailable.
+
+The composer owns a fourth deferred action, quit. If there is a pending
+save, the first Ctrl+C waits for all requested saves to receive local receipts.
+Keep input, the visible wait state and status polling active. Esc cancels
+the exit. A second Ctrl+C during that wait immediately exits. A save failure
+or subsequent editing cancels the pending quit. A successful receipt with
+newer unsaved edits keeps the user in the letter and offers F1. Do not save
+anything implicitly. Outside a pending save, leave Ctrl+C unchanged.
+
+Route the terminal interrupt at the boundary of the full compose interaction
+so the recipient selector, references and queue cannot bypass the guard.
+Keep the editor and cursor alive across the transition. Leave the host,
+pending intent format, attachment inputs and normal navigation untouched.
+Test clean and dirty receipts, two requests, repeated interrupts, cancellation,
+save errors and terminal restoration while the writer is still blocked.
+
+### Independent review
+
+* A queued request exists only in the editing process until submitted. Do
+  not quit just because the first receipt arrived. Carry the quit request
+  into the last queued save. Allow a local editing copy with pending sync
+  to satisfy the wait. An unknown or rejected reply must keep editing open.
+* Waiting for a receipt must not initiate a send or discard changes made
+  after F1. Replace any prior deferred action. Check for unsaved changes
+  after the last receipt and give clear feedback when that cancels quitting.
+  Actual edits cancel the exit immediately. Resize and mouse movement do not.
+* Interruption inside a nested view must release footer focus before returning
+  to the composer. A second interrupt is intentionally destructive. Describe
+  the force option and keep Escape discoverable. Never delay a second
+  interrupt behind a network request. The host still owns submitted work.
+
+Approved for explicit F1 requests only. The force option, a process kill or
+loss of the terminal can still abandon a request not yet handed to the host.
+
+### Implementation review
+
+| Requirement | Implementation and evidence |
+| --- | --- |
+| Wait for the latest request | `compose/saving.rs` carries Quit across follow-up submissions. Tests cover replacement of deferred send, a second interrupt, a broken connection and a local-only acknowledgment. |
+| Protect later typing | A dirty editor cancels automatic quit at the last receipt. In a PTY, cancelling, editing again and requesting exit left the newer title visible. A new F1 then saved it and quit. |
+| Restore the terminal | `live.rs` catches interrupts around the full edit loop and releases queue focus. `letter_editor.rs` renders the force warning and cancellation hint. The five blocked-writer exercises covered normal exit, cancellation, forced exit, a recipient picker and the queue. The second interrupt restored the terminal before the writer was released. |
+
+All five runs verified the expected version on disk and in an isolated bare
+repository. Only the force case intentionally lost the unsubmitted version.
+None sent a letter. All 94 tests including docs passed. Formatting, diff
+checks and Clippy completed with 16 existing warnings. Nightly branch coverage
+was 100% for saving.rs, 5.47% for letter_editor.rs, 0% for live.rs and 50.17%
+overall. The interactive PTY runs are separate. No change to confirmation
+semantics or the session protocol. This revision supersedes the earlier
+single-interrupt limitation in step 2.

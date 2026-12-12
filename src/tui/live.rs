@@ -756,15 +756,35 @@ fn compose(
         return Err(io::Error::other("Missing team roster"));
     };
     let roster = profile.team.roster();
+    let mut composer = super::compose::saving::Composer::open(state, saved);
+    let mut form = super::letter_editor::LetterEditor::default();
+    loop {
+        // Include interrupts from nested pickers and the task queue.
+        match edit_letter(t, client, c, board, &roster, &mut composer, &mut form) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && composer.defer_quit() => {
+                t.footer_focus = false;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn edit_letter(
+    t: &mut Term,
+    client: &mut Client,
+    c: ThemeColor,
+    board: &[LetterRow],
+    roster: &[(&str, &str)],
+    composer: &mut super::compose::saving::Composer<'_>,
+    form: &mut super::letter_editor::LetterEditor,
+) -> io::Result<()> {
+    use super::compose::saving::AfterSave;
     let letters: Vec<_> = board
         .iter()
         .map(|l| (l.id.as_str(), l.title.as_str()))
         .collect();
-    use super::compose::saving::{AfterSave, Composer};
-    let mut composer = Composer::open(state, saved);
-    let mut form = super::letter_editor::LetterEditor::default();
     loop {
-        let action = form.interact(t, c, &mut composer, &roster, board)?;
+        let action = form.interact(t, c, composer, roster, board)?;
         match action {
             Action::Back if composer.defer(AfterSave::Leave) => continue,
             Action::Button(6) if composer.defer(AfterSave::ConfirmSend) => continue,
@@ -784,7 +804,14 @@ fn compose(
                 }
             }
             Action::Button(0) => {
-                if let Some(v) = choose(t, c, "收件人", &roster, &[editing.to.clone()], false)? {
+                if let Some(v) = choose(
+                    t,
+                    c,
+                    "收件人",
+                    roster,
+                    std::slice::from_ref(&editing.to),
+                    false,
+                )? {
                     editing.to = v.into_iter().next().unwrap_or_default()
                 }
             }
@@ -795,7 +822,7 @@ fn compose(
                     .filter(|s| !s.is_empty())
                     .map(String::from)
                     .collect::<Vec<_>>();
-                if let Some(v) = choose(t, c, "抄送", &roster, &old, true)? {
+                if let Some(v) = choose(t, c, "抄送", roster, &old, true)? {
                     editing.cc = v.join(",")
                 }
             }
@@ -822,8 +849,8 @@ fn compose(
                         let summary = format!(
                             "标题  {}\n收件  {}\n抄送  {}\n引用  {}\n子任务  {}\n附件  {}\n\n{}",
                             editing.title,
-                            super::letter_editor::names(std::iter::once(&editing.to), &roster),
-                            super::letter_editor::names(editing.cc.split(','), &roster),
+                            super::letter_editor::names(std::iter::once(&editing.to), roster),
+                            super::letter_editor::names(editing.cc.split(','), roster),
                             super::letter_editor::names(editing.references.iter(), &letters),
                             super::letter_editor::names(editing.dependencies.iter(), &letters),
                             editing

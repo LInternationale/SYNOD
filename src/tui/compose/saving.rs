@@ -26,6 +26,7 @@ pub(in crate::tui) enum AfterSave {
     Edit,
     Leave,
     ConfirmSend,
+    Quit,
 }
 
 struct Saving<R> {
@@ -39,6 +40,7 @@ enum Feedback {
     Committed,
     Synced,
     LocalOnly,
+    QuitCancelled,
     Error(String),
 }
 
@@ -72,6 +74,7 @@ impl<'a, R: DraftSave> Composer<'a, R> {
             return match save.after {
                 AfterSave::Leave => "保存后返回 · 按任意键继续编辑",
                 AfterSave::ConfirmSend => "保存后核对寄信内容 · 按任意键继续编辑",
+                AfterSave::Quit => "保存后退出 · 再按 Ctrl+C 强制退出",
                 AfterSave::Edit if save.next.is_some() => "下一版等待保存 · 可继续编辑",
                 AfterSave::Edit => "正在保存草稿 · 可继续编辑",
             };
@@ -79,6 +82,7 @@ impl<'a, R: DraftSave> Composer<'a, R> {
         match &self.feedback {
             Feedback::None => "",
             Feedback::Error(reason) => reason,
+            Feedback::QuitCancelled => "退出已取消 · F1 存草稿",
             _ if !self.clean() => "有新修改 · F1 存草稿",
             Feedback::Committed => "草稿已在本机提交",
             Feedback::Synced => "草稿已同步",
@@ -100,6 +104,20 @@ impl<'a, R: DraftSave> Composer<'a, R> {
             return true;
         }
         false
+    }
+
+    pub(in crate::tui) fn quitting(&self) -> bool {
+        matches!(
+            &self.saving,
+            Some(Saving {
+                after: AfterSave::Quit,
+                ..
+            })
+        )
+    }
+
+    pub(in crate::tui) fn defer_quit(&mut self) -> bool {
+        !self.quitting() && self.defer(AfterSave::Quit)
     }
 
     pub(in crate::tui) fn resume(&mut self) -> bool {
@@ -166,6 +184,10 @@ impl<'a, R: DraftSave> Composer<'a, R> {
             && next != self.letter.saved
         {
             self.start(next, save.after);
+            return AfterSave::Edit;
+        }
+        if save.after == AfterSave::Quit && !self.clean() {
+            self.feedback = Feedback::QuitCancelled;
             return AfterSave::Edit;
         }
         save.after
@@ -278,6 +300,57 @@ mod tests {
             assert_eq!(commit(&mut c, "e"), after);
             assert!(c.clean());
         }
+    }
+
+    #[test]
+    fn quit_waits_for_the_last_explicit_request_and_can_be_overridden() {
+        let mut c = saving();
+        c.letter.current.body.push('2');
+        c.save();
+        assert!(c.defer(AfterSave::ConfirmSend));
+        assert!(c.defer_quit());
+        assert!(c.quitting());
+        assert!(c.message().contains("强制退出"));
+        assert_eq!(commit(&mut c, "a"), AfterSave::Edit);
+        assert!(c.quitting());
+        assert_eq!(commit(&mut c, "b"), AfterSave::Quit);
+        assert_eq!(c.letter.saved.body, "First2");
+        assert!(!c.defer_quit());
+
+        let mut c = saving();
+        assert!(c.defer_quit());
+        assert!(!c.defer_quit());
+        assert!(c.resume());
+        assert!(!c.quitting());
+        assert_eq!(commit(&mut c, "a"), AfterSave::Edit);
+    }
+
+    #[test]
+    fn quitting_never_discards_later_edits_or_assumes_an_unknown_receipt() {
+        let mut c = saving();
+        c.letter.current.body.push('2');
+        assert!(c.defer_quit());
+        assert_eq!(commit(&mut c, "a"), AfterSave::Edit);
+        assert!(c.message().contains("退出已取消"));
+        assert_eq!(c.letter.current.body, "First2");
+        assert_eq!(c.letter.saved.body, "First");
+        assert!(!c.busy());
+
+        let mut c = saving();
+        assert!(c.defer_quit());
+        c.saving.as_mut().unwrap().reply.result = Some(Err(io::ErrorKind::BrokenPipe.into()));
+        assert_eq!(c.poll(), AfterSave::Edit);
+        assert!(!c.quitting());
+        assert!(c.message().contains("保存未确认"));
+
+        let mut c = saving();
+        assert!(c.defer_quit());
+        c.saving.as_mut().unwrap().reply.result = Some(Ok(Reply::Saved(
+            c.letter.current.clone(),
+            Some("offline".into()),
+        )));
+        assert_eq!(c.poll(), AfterSave::Quit);
+        assert!(c.clean());
     }
 
     #[test]

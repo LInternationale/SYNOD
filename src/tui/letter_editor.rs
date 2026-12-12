@@ -100,6 +100,7 @@ impl LetterEditor {
             match composer.poll() {
                 AfterSave::Leave => return Ok(Action::Back),
                 AfterSave::ConfirmSend => return Ok(Action::Button(6)),
+                AfterSave::Quit => return Err(io::ErrorKind::Interrupted.into()),
                 AfterSave::Edit => {}
             }
             let message = composer.message();
@@ -279,6 +280,7 @@ impl LetterEditor {
                     bounds.push((save + i, r));
                 }
                 let tip = match self.focus {
+                    _ if composer.quitting() => "esc · 取消退出    强制退出可能丢失修改",
                     0 => "输入 · 编辑标题",
                     1..=4 => "enter · 选择",
                     5 if self.editing => "方向键 · 移动光标    esc · 结束编辑",
