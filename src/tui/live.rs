@@ -493,13 +493,17 @@ fn app(t: &mut Term, file: &Path) -> io::Result<()> {
                 Ok(Reply::QueuedLetter(d)) => {
                     queued_letter(t, &mut client, color, &d, &actor, &published)?
                 }
-                Ok(Reply::Letter(l)) => task_detail(t, &mut client, color, &l, &published)?,
+                Ok(Reply::Letter(l)) => {
+                    task_detail(t, &mut client, &roots.state, color, l, &published)?
+                }
                 Err(e) => notice(t, color, &e.to_string())?,
                 _ => return Err(io::Error::other("Missing frozen letter")),
             },
             BoardAction::Read(id) => {
                 match client.request(Request::Read(id)) {
-                    Ok(Reply::Letter(l)) => task_detail(t, &mut client, color, &l, &published)?,
+                    Ok(Reply::Letter(l)) => {
+                        task_detail(t, &mut client, &roots.state, color, l, &published)?
+                    }
                     Err(e) => notice(t, color, &e.to_string())?,
                     _ => return Err(io::Error::other("Missing published letter")),
                 }
@@ -1411,432 +1415,120 @@ fn choose(
     }
 }
 
-/// Inspect the signed original and stage the manual completion flag separately from progress.
+struct TaskClient<'a> {
+    root: &'a Path,
+    client: &'a mut Client,
+}
+
+impl super::reader::TaskSession for TaskClient<'_> {
+    type Ticket = crate::session::transport::PendingReply;
+
+    fn submit(
+        &mut self,
+        id: &str,
+        change: &crate::application::letters::TaskChange,
+    ) -> io::Result<Self::Ticket> {
+        Client::connect(self.root)?.submit(Request::Background(BackgroundWrite::Task {
+            letter: id.into(),
+            change: change.clone(),
+        }))
+    }
+
+    fn receive(&mut self, ticket: &mut Self::Ticket) -> io::Result<Option<Reply>> {
+        ticket.try_receive()
+    }
+
+    fn refreshed(&mut self, id: &str) -> io::Result<Option<PublishedLetter>> {
+        match self.client.request(Request::PublicationStatus)? {
+            Reply::PublicationStatus(PublicationState::Pushing) => return Ok(None),
+            Reply::PublicationStatus(_) => {}
+            _ => return Err(io::Error::other("Missing publication status")),
+        }
+        let Reply::Published(letters) = self.client.request(Request::Published)? else {
+            return Err(io::Error::other("Missing published letters"));
+        };
+        letters
+            .into_iter()
+            .find(|letter| letter.id == id)
+            .map(Some)
+            .ok_or_else(|| io::Error::other("Missing updated letter"))
+    }
+}
+
+/// Read a published original while the session prepares and pushes task changes.
 fn task_detail(
     t: &mut Term,
     client: &mut Client,
+    state: &Path,
     color: ThemeColor,
-    initial: &PublishedLetter,
+    initial: PublishedLetter,
     board: &[LetterRow],
 ) -> io::Result<()> {
-    use crate::application::letters::TaskChange;
+    use super::reader::{Action, Reader};
+
     let Reply::Team(Some(profile)) = client.request(Request::Profile)? else {
         return Err(io::Error::other("Missing team roster"));
     };
     let roster = profile.team.roster();
-    let mut letter = initial.clone();
-    let mut staged = letter.completed;
-    let mut ticks: Vec<_> = letter.checklist.iter().map(|i| i.checked).collect();
-    let mut reveal = false;
-    let mut focus = 0usize;
-    let mut message = String::new();
-    let mut scroll = 0u16;
-    let mut awaiting_confirmation = false;
+    let titles = board
+        .iter()
+        .map(|l| (l.id.as_str(), l.title.as_str()))
+        .collect::<Vec<_>>();
+    let mut session = TaskClient {
+        root: state,
+        client,
+    };
+    let mut reader = Reader::open(initial);
     loop {
-        if awaiting_confirmation
-            && let Reply::PublicationStatus(state) = client.request(Request::PublicationStatus)?
-            && state != PublicationState::Pushing
-            && let Reply::Published(current) = client.request(Request::Published)?
-            && let Some(updated) = current.into_iter().find(|l| l.id == letter.id)
-        {
-            for (i, item) in updated.checklist.iter().enumerate() {
-                if ticks[i] == letter.checklist[i].checked {
-                    ticks[i] = item.checked;
-                }
-            }
-            if staged == letter.completed {
-                staged = updated.completed;
-            }
-            let mut updated = updated;
-            if updated.attachment_names.is_none() {
-                updated.attachment_names = letter.attachment_names.take();
-            }
-            letter = updated;
-            awaiting_confirmation = false;
-            message.clear();
+        if t.footer_has_focus() {
+            reader.resume();
         }
-        let mut bounds = Vec::new();
-        let mut max_scroll = 0;
-        let footer_focus = t.footer_has_focus();
-        let body_focus = ticks.len() + 2;
-        t.draw(|f| {
-            let outer = super::page(&letter.title, color);
-            let inner = outer.inner(f.area());
-            f.render_widget(outer, f.area());
-            let show_progress = !letter.dependencies.is_empty() || !letter.checklist.is_empty();
-            let [
-                addresses,
-                subtasks,
-                progress,
-                body_label,
-                viewport,
-                feedback,
-                footer,
-            ] = Layout::vertical([
-                Constraint::Length(3),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(0),
-                Constraint::Length(u16::from(!message.is_empty())),
-                Constraint::Length(1),
-            ])
-            .areas(inner);
-            f.render_widget(
-                Paragraph::new("正文    ").style(if focus == body_focus {
-                    color.highlight()
-                } else {
-                    Default::default()
-                }),
-                Rect {
-                    width: body_label.width.min(8),
-                    ..body_label
-                },
-            );
-            let body = Rect {
-                width: viewport.width.saturating_sub(1),
-                ..viewport
+        let mut action = reader.poll(&mut session);
+        if action == Action::Stay {
+            let active = !t.footer_has_focus();
+            t.draw_with_hint(|f, width| reader.draw(f, color, active, width, &roster, &titles))?;
+            if reader.waiting() && !event::poll(std::time::Duration::from_millis(100))? {
+                continue;
+            }
+            // The reader can reach the queue by Tab before the end of a long body.
+            action = match t.page_input(false, color) {
+                Ok(Event::Key(k)) if !active && k.code == KeyCode::Tab => {
+                    reader.first();
+                    Action::Stay
+                }
+                Ok(event) => reader.handle(event, &mut session),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    t.footer_focus = false;
+                    reader.interrupt()
+                }
+                Err(e) => return Err(e),
             };
-            let titles = board
-                .iter()
-                .map(|l| (l.id.as_str(), l.title.as_str()))
-                .collect::<Vec<_>>();
-            let value = super::letter_editor::names(letter.dependencies.iter(), &titles);
-            f.render_widget(
-                Paragraph::new(ratatui::text::Line::from(vec![
-                    ratatui::text::Span::styled(
-                        "子任务  ",
-                        if focus == 1 {
-                            color.highlight()
-                        } else {
-                            Default::default()
-                        },
-                    ),
-                    ratatui::text::Span::raw(value),
-                ])),
-                subtasks,
-            );
-            bounds.push((1, subtasks));
-            let names = super::letter_editor::names;
-            let addresses_text = format!(
-                "发件人  {}\n收件人  {}\n抄送  {}",
-                names(std::iter::once(&letter.author), &roster),
-                names(std::iter::once(&letter.to), &roster),
-                super::letter_editor::names(letter.cc.iter(), &roster)
-            );
-            f.render_widget(Paragraph::new(addresses_text), addresses);
-            let [check, meter] =
-                Layout::horizontal([Constraint::Length(10), Constraint::Min(0)]).areas(progress);
-            f.render_widget(
-                Paragraph::new(super::checkbox(staged, "完成", focus == 0, color)),
-                check,
-            );
-            bounds.push((0, check));
-            if show_progress {
-                let [r, g, b] = color.0;
-                f.render_widget(
-                    ratatui::widgets::Gauge::default()
-                        .gauge_style(
-                            ratatui::style::Style::default()
-                                .fg(color.rgb())
-                                .bg(ratatui::style::Color::Rgb(r / 4, g / 4, b / 4)),
-                        )
-                        .ratio(letter.progress_done as f64 / letter.progress_total.max(1) as f64)
-                        .label(format!(
-                            "{}/{}",
-                            letter.progress_done, letter.progress_total
-                        )),
-                    meter,
-                );
+        }
+        match action {
+            Action::Stay => {}
+            Action::Leave => {
+                t.footer_focus = false;
+                return Ok(());
             }
-            let mut text = String::new();
-            let mut lines: Vec<ratatui::text::Line> = Vec::new();
-            let mut positions = Vec::new();
-            let mut next_item = letter.checklist.iter().enumerate().peekable();
-            for (line, raw) in letter.body.lines().enumerate() {
-                if let Some(&(i, item)) = next_item.peek()
-                    && item.line == line
-                {
-                    positions.push((i + 2, lines.len()));
-                    lines.push(super::checkbox(
-                        ticks[i],
-                        &item.label,
-                        focus == i + 2,
-                        color,
-                    ));
-                    next_item.next();
-                } else {
-                    lines.push(raw.to_owned().into());
-                }
-            }
-            if let Some(names) = &letter.attachment_names
-                && !names.is_empty()
-            {
-                lines.push(ratatui::text::Line::styled(
-                    "─".repeat(usize::from(body.width)),
-                    ratatui::style::Style::default().fg(color.rgb()),
-                ));
-                lines.push("附件".into());
-                lines.extend(
-                    names
-                        .iter()
-                        .map(|name| ratatui::text::Line::raw(name.as_str())),
-                );
-            }
-            text.clear();
-            if !letter.references.is_empty() {
-                text.push_str("\n\n引用");
-                for id in &letter.references {
-                    text.push_str("\n");
-                    text.push_str(
-                        board
-                            .iter()
-                            .find(|l| &l.id == id)
-                            .map_or(id.as_str(), |l| l.title.as_str()),
-                    );
-                }
-            }
-            lines.extend(text.lines().map(|s| s.to_owned().into()));
-            let heights: Vec<_> = lines
-                .iter()
-                .scan(0usize, |offset, line| {
-                    let y = *offset;
-                    *offset += Paragraph::new(line.clone())
-                        .wrap(Wrap { trim: false })
-                        .line_count(body.width);
-                    Some((y, *offset))
-                })
-                .collect();
-            if reveal && let Some((_, line)) = positions.iter().find(|(i, _)| *i == focus) {
-                let y = heights[*line].0.min(u16::MAX as usize) as u16;
-                scroll = scroll
-                    .min(y)
-                    .max(y.saturating_sub(body.height.saturating_sub(1)));
-            }
-            reveal = false;
-            max_scroll = heights.last().map_or(0, |h| {
-                h.1.saturating_sub(body.height as usize)
-                    .min(u16::MAX as usize) as u16
-            });
-            scroll = scroll.min(max_scroll);
-            for (id, line) in positions {
-                let (start, end) = heights[line];
-                let from = start.max(scroll as usize);
-                let to = end.min(scroll as usize + body.height as usize);
-                if from < to {
-                    bounds.push((
-                        id,
-                        Rect::new(
-                            body.x,
-                            body.y + (from - scroll as usize) as u16,
-                            body.width,
-                            (to - from) as u16,
-                        ),
-                    ));
-                }
-            }
-            f.render_widget(
-                Paragraph::new(lines)
-                    .wrap(Wrap { trim: false })
-                    .scroll((scroll, 0)),
-                body,
-            );
-            super::scroll_gutter(
-                f,
-                viewport,
-                usize::from(scroll),
-                usize::from(max_scroll),
-                color,
-                focus == body_focus && !footer_focus,
-            );
-            bounds.push((body_focus, viewport));
-            bounds.push((body_focus, body_label));
-            f.render_widget(Paragraph::new(message.as_str()), feedback);
-            f.render_widget(
-                Paragraph::new(if focus == 1 {
-                    "enter · 设置子任务"
-                } else if focus == body_focus {
-                    "↑↓ · 滚动正文    PgUp/PgDn · 翻页"
-                } else {
-                    "space · 切换勾选    enter · 提交    PgUp/PgDn · 滚动正文"
-                }),
-                footer,
-            );
-        })?;
-        let submit = match t.page_input(focus == body_focus && scroll == max_scroll, color)? {
-            Event::Key(k) if k.kind == KeyEventKind::Press => match k.code {
-                KeyCode::Esc => return Ok(()),
-                KeyCode::Char(' ') if (2..body_focus).contains(&focus) => {
-                    ticks[focus - 2] = !ticks[focus - 2];
-                    false
-                }
-                KeyCode::Char(' ') if focus == 0 => {
-                    staged = !staged;
-                    message.clear();
-                    false
-                }
-                KeyCode::PageUp => {
-                    focus = body_focus;
-                    scroll = scroll.saturating_sub(5);
-                    false
-                }
-                KeyCode::PageDown => {
-                    focus = body_focus;
-                    scroll = scroll.saturating_add(5);
-                    false
-                }
-                KeyCode::Enter if focus == body_focus => false,
-                KeyCode::Enter => true,
-                KeyCode::Down if focus == 1 => {
-                    focus = 0;
-                    false
-                }
-                KeyCode::Up if focus == 0 && scroll == 0 => {
-                    focus = 1;
-                    false
-                }
-                KeyCode::Down => {
-                    let next = if focus == 0 { 2 } else { focus + 1 };
-                    if next < ticks.len() + 2 && bounds.iter().any(|(id, _)| *id == next) {
-                        focus = next;
-                    } else {
-                        focus = body_focus;
-                        scroll = scroll.saturating_add(1).min(max_scroll);
-                    }
-                    false
-                }
-                KeyCode::Up if focus != 1 => {
-                    if focus == body_focus && scroll > 0 {
-                        scroll -= 1;
-                        continue;
-                    }
-                    let prev = focus.saturating_sub(1);
-                    if prev >= 2 && bounds.iter().any(|(id, _)| *id == prev) {
-                        focus = prev;
-                    } else if scroll > 0 {
-                        focus = body_focus;
-                        scroll -= 1;
-                    } else {
-                        focus = 0;
-                    }
-                    false
-                }
-                code if let Some(next) =
-                    super::focus_step(code, focus, body_focus + 1, &bounds) =>
-                {
-                    focus = next;
-                    reveal = true;
-                    false
-                }
-                _ => false,
-            },
-            Event::Mouse(m)
-                if matches!(
-                    m.kind,
-                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                ) =>
-            {
-                focus = body_focus;
-                scroll = if m.kind == MouseEventKind::ScrollUp {
-                    scroll.saturating_sub(3)
-                } else {
-                    scroll.saturating_add(3)
-                };
-                false
-            }
-            Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
-                if let Some((i, _)) = bounds
+            Action::Quit => return Err(io::ErrorKind::Interrupted.into()),
+            Action::Footer => t.footer_focus = true,
+            Action::Pick => {
+                let options = titles
                     .iter()
-                    .find(|(_, r)| r.contains(Position::new(m.column, m.row)))
-                {
-                    focus = *i;
-                    if focus == body_focus {
-                        false
-                    } else if focus >= 2 {
-                        ticks[focus - 2] = !ticks[focus - 2];
-                        false
-                    } else if focus == 0 {
-                        staged = !staged;
-                        false
-                    } else {
-                        true
-                    }
-                } else {
-                    false
+                    .copied()
+                    .filter(|(id, _)| *id != reader.letter.id)
+                    .collect::<Vec<_>>();
+                if let Some(selected) = choose(
+                    t,
+                    color,
+                    "子任务设置",
+                    &options,
+                    &reader.letter.dependencies,
+                    true,
+                )? {
+                    reader.subtasks(selected, &mut session);
                 }
             }
-            _ => false,
-        };
-        if !submit {
-            continue;
-        }
-        let change = if focus == 0 {
-            if staged == letter.completed {
-                continue;
-            }
-            TaskChange::Completion(staged)
-        } else if focus >= 2 {
-            let item = &letter.checklist[focus - 2];
-            if item.checked == ticks[focus - 2] {
-                continue;
-            }
-            TaskChange::Checklist(crate::application::letters::ChecklistChange {
-                line: item.line,
-                checked: ticks[focus - 2],
-            })
-        } else {
-            let options = board
-                .iter()
-                .filter(|l| l.id != letter.id)
-                .map(|l| (l.id.as_str(), l.title.as_str()))
-                .collect::<Vec<_>>();
-            let Some(selected) =
-                choose(t, color, "子任务设置", &options, &letter.dependencies, true)?
-            else {
-                continue;
-            };
-            TaskChange::Subtasks {
-                selected,
-                observed: letter.dependencies.clone(),
-            }
-        };
-        match client.request(Request::Background(BackgroundWrite::Task {
-            letter: letter.id.clone(),
-            change: change.clone(),
-        })) {
-            Ok(Reply::Committed) => {
-                awaiting_confirmation = true;
-                match change {
-                    TaskChange::Completion(value) => letter.completed = value,
-                    TaskChange::Checklist(item) => {
-                        if let Some(entry) =
-                            letter.checklist.iter_mut().find(|e| e.line == item.line)
-                        {
-                            entry.checked = item.checked;
-                        }
-                    }
-                    TaskChange::Subtasks { selected, .. } => letter.dependencies = selected,
-                }
-                message = "已在本机提交".into();
-            }
-            Ok(Reply::Ready) => {
-                message = "已同步".into();
-                if let Reply::Published(letters) = client.request(Request::Published)?
-                    && let Some(updated) = letters.into_iter().find(|l| l.id == letter.id)
-                {
-                    for (i, item) in updated.checklist.iter().enumerate() {
-                        if focus == i + 2 || ticks[i] == letter.checklist[i].checked {
-                            ticks[i] = item.checked;
-                        }
-                    }
-                    if focus == 0 || staged == letter.completed {
-                        staged = updated.completed;
-                    }
-                    letter = updated;
-                }
-            }
-            Err(e) => message = e.to_string(),
-            _ => return Err(io::Error::other("Missing task acknowledgement")),
         }
     }
 }

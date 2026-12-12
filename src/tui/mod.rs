@@ -240,6 +240,8 @@ fn checkbox<'a>(
 
 #[cfg(unix)]
 mod letter_editor;
+#[cfg(unix)]
+mod reader;
 
 fn shortcut(key: crossterm::event::KeyEvent, count: usize, _editing: bool) -> Option<usize> {
     let KeyCode::F(n) = key.code else { return None };

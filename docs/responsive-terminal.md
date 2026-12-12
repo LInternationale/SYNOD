@@ -633,3 +633,119 @@ The 102 tests including docs passed. Formatting and diff checks passed, with
 `verified.rs`, 100% in the draft preparer, 58.61% in the wider operations
 module and 51.06% overall. The PTY still waited for a receipt before paging,
 as expected for this adapter-only change. No deviations from v2.
+
+## 9. Reading while task updates are pending
+
+### Design v1, pending review
+
+The reader must stay interactive before the receipt for a completion,
+checklist or subtask change. Preserve Space to stage, Enter to commit the
+focused change, Enter to finish the subtask picker and Escape to return.
+Show which part of the operation is pending. Users can page through the
+body, move focus, inspect the queue and stage more checkbox edits while
+the writer waits. Never consider a later toggle to be an explicit submit.
+
+Keep the v9 task operation, outbox and session writer. The live loop owns
+the terminal, status and picker. Extract a private reader within the TUI
+to own the letter, staged checkboxes, presentation, hit areas and submission
+state. A small task session interface separates local submission and polling
+from this logic. Its production implementation uses a dedicated PendingReply
+and the existing cached queries. No new workers or background polling when
+the page is closed.
+
+When Enter submits, freeze exactly one TaskChange. While the local receipt
+is outstanding, suppress repeated submits and keep staging available.
+Preserve both newer input on the submitted control and edits to other
+controls. On a local acknowledgment, allow further explicit submissions or
+navigation while the host pushes. On a no-op acknowledgment or after push,
+reconcile with the matching published letter and verified counts. On error,
+stay in the reader and explain that the update is unconfirmed.
+
+Use a compact changing notice beside the body heading. Never add or remove
+body rows in response to acknowledgments. Preserve the standard page theme,
+addresses, subtask names, progress gauge, attachment names, references,
+scroll gutter and focused footer. Keep readable hints in the space left by
+the task status. Give keyboard and mouse the same targets, including wrapped
+checklist lines. Test independently of a terminal, then repeat the PTY
+scenario that blocked in step 8. Also exercise a pending push, double Enter,
+new checkboxes, deferred navigation, network failure and a resize.
+
+### Independent review and revision v2
+
+* A positional vector can panic or update a different task after refresh.
+  Identify a checkbox by the manual completion target or immutable body
+  line. Maintain its submitted and displayed values separately. Update only
+  the submitted value when a receipt arrives. Carry outstanding choices
+  across a refresh by target. Keep cached attachment names when reading
+  earlier boards without that field. Retain subtask conflict detection by
+  passing the original observed set.
+* Publication status is shared. It can indicate when to read the cached
+  board, but cannot prove a specific task was applied. Only show success
+  when the matching letter reflects the submitted value. A divergent view
+  or a lost receipt must not imply success. Use the verified progress counts
+  until a fresh projection is available. A second request after a receipt
+  supersedes the previous feedback. Do not retry in the TUI.
+* Dropping an outstanding request on page exit can hide local errors and
+  permit an identity change before the writer starts. Defer Escape or the
+  first interrupt until the local receipt, allow cancellation and restore
+  the terminal on a second interrupt. Leave immediately when only the push
+  remains. Failures cancel a deferred exit. A live queue or footer must
+  release focus when returning or interrupting. Poll with a bounded wait
+  only while the receipt is outstanding.
+* Share rendered positions with activation and reveal. Use Tab in reading
+  order, Page Up and Page Down by viewport, and keep the header and status
+  stable. Reserve the full footer first. Compact addresses on short screens
+  before sacrificing the body. Suppress page focus when the queue footer
+  owns it. Include zero size, narrow, long and wrapped lines, footer focus,
+  stale results and keyboard and pointer equivalence in tests.
+
+Approved through v2 for published letters. Draft handling, read-only delivery
+previews, the session and the Git protocol remain unchanged.
+
+### Interaction review, revision v3
+
+The held-push test exposed an ambiguous receipt when another checkbox had
+already changed. Compare displayed values with the request in flight, even
+when the same checkbox has been toggled back to its original state. Tell the
+reader that additional choices are still staged. Give a pending exit a
+specific cancellation hint. Use shorter complete notices on narrow screens.
+
+The shared footer only intercepted Tab at the end of a scrolled document.
+Allow the reader to request footer focus on Tab from the body regardless of
+scroll position. Down still scrolls to the end. Reverse traversal from the
+first control must reach the footer, and a return to the page must release
+the footer. Preserve the original behavior for other pages.
+
+Independent review requires that an extra checkbox and the single submitted
+checkbox are distinguishable without adding a line or changing any hit box.
+Test toggling the same control twice and a different pending control. Footer
+activation must cancel deferred navigation, just like intentional input on
+the page. Keep input state local to this reader and use the shared queue
+and its existing focus hooks. Approved with these constraints.
+
+### Implementation review
+
+| Requirement | Implementation and evidence |
+| --- | --- |
+| Responsive updates | `live::TaskClient` sends the existing background task over one dedicated connection. The reader polls it between events. With the startup writer held, the terminal showed a pending state in 23 ms, then paged in 5 ms. It previously showed nothing until the hold ended. Double Enter produced exactly one event. |
+| Accurate staging | `reader.rs` tracks completion and each body line independently. Tests cover toggling back during submission, preserving other choices, no-op replies, mismatched letters and line changes. Subtask changes keep the observed set. The adapter obtains counts from the verified projection. |
+| Stable display | `reader/view.rs` puts notices in the body heading, shortens addresses for low heights, reuses line bounds and prioritizes whole hints. Buffer tests check theme, inactive focus, wrap, click targets, zero size, scroll, attachments and references. A PTY resized during a push retained a new staged change. |
+| Navigation and recovery | The live client entered the queue via Tab mid-document and returned to the same text. Tests and PTY runs covered cancelling return, leaving or quitting at the receipt, forcing exit, and interrupts inside the queue. A simulated failed fetch kept the reader open with an unconfirmed notice. Restarting online delivered the one pending checklist edit exactly once. |
+
+All 114 tests including seven documentation tests passed. Formatting,
+diff checks and the release build passed. Clippy completed with 15 existing
+warnings. Nightly branch coverage was 95.83% in the reader model, 96.59% in
+the view, 90.48% in `tui/mod.rs` and 55.82% overall. The standard suite does
+not launch the interactive loop. Separately, 18 instrumented PTY processes
+covered 21.38% of `live.rs` and 32.03% of `letter_editor.rs`. The harness
+now waits for the test result and reaps the process before restarting, fixing
+a false timeout when both reads of the process status raced a clean exit.
+
+Final HTTPS trials on this revision took 5.118 s cold and 3.591 s warm for
+synchronization, with two remote commands each. Warm first paint took 63 ms
+and opening a local letter took 3 ms. During startup a save notice took 27 ms,
+the next edit took 2 ms and the local commit receipt arrived at 7.112 s.
+The test intercepted the outgoing push, checked the exact text stored locally
+and confirmed the later edit was still present. Remote branches were unchanged.
+The reader follows v3. Further edits require their own explicit submission
+and leaving discards unsubmitted checkbox choices.
