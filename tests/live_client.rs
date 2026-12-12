@@ -36,6 +36,37 @@ fn initial_publication_can_recover_after_lost_confirmation() -> io::Result<()> {
     fs::remove_dir_all(root)
 }
 
+#[test]
+#[ignore = "runs the interactive client in local PTYs using Python 3"]
+fn terminal_remains_responsive_during_fetch() -> io::Result<()> {
+    let result = Command::new("python3")
+        .args(["-I", "tests/terminal/slow_fetch.py"])
+        .arg(std::env::current_exe()?)
+        .status()?;
+    assert!(
+        result.success(),
+        "Terminal regression driver failed: {result}"
+    );
+    Ok(())
+}
+
+fn seed_cached_letter(state: &Path, team: &NewTeam, remote: &str) -> io::Result<()> {
+    let lines = (0..25)
+        .map(|n| format!("line {n:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let draft = synod::session::protocol::Draft {
+        title: "Timeline".into(),
+        to: "member-alice".into(),
+        body: format!("- [ ] Budget\n- [x] Scale\n\n{lines}\n- [ ] Publish"),
+        ..Default::default()
+    };
+    let letter = operations::FrozenSend::new("member-chen", team.id(), draft)?;
+    operations::send_letter(state, team, remote, &letter)?;
+    operations::published_snapshot(state, team, remote)?;
+    Ok(())
+}
+
 /// PTY harness entry point. The test process uses only the supplied temporary configuration.
 #[test]
 fn isolated_terminal() {
@@ -67,6 +98,9 @@ fn isolated_terminal() {
             &operations::freeze_initial("member-alice").expect("timestamp"),
         )
         .expect("publish");
+        if std::env::var_os("SYNOD_TEST_CACHED_LETTER").is_some() {
+            seed_cached_letter(&roots.state, &team, remote).expect("cache letter");
+        }
         let profile = Profile {
             team,
             human: "member-alice".into(),

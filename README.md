@@ -80,3 +80,9 @@ SYNOD 是为竞赛小队设计的终端协作工具。以三位队员各带一�
 TUI 和 MCP 连接同一个本机会话。它统一处理两种身份发起的操作，队伍仓库的提交和检出都经过 git-adapter。每条自动提交的消息都是一份 TOML 文档。后续开发以[文件组织规范](docs/file-layout.md)、[队伍 Git 提交协议](docs/git-commit-format.md)和[客户端会话设计](docs/client-session.md)为准。
 
 仓库提供一份六成员队伍样例，包含两封有依赖的信、Alice 的完成事件，以及独立发布的模型结果和论文插图。[查看队伍目录](tests/fixtures/v1/team) · [查看可重放的提交历史](tests/fixtures/v1/history.toml)
+
+**离线复现慢速同步**　在 macOS 或 Linux 上，准备好项目依赖、Git 和 Python 3 后，可单独运行下面的终端回归测试. 它会在临时仓库中暂停 Git 拉取，检查搜索、翻页、保存草稿、切换工作区和窄屏点击，随后放行并核对提交. 无需 GitHub 账号或真实队伍配置. [测试设计](docs/responsive-terminal.md#11-replaying-slow-sync-without-a-network-connection)
+
+```sh
+cargo test --test live_client --offline -- --ignored --exact terminal_remains_responsive_during_fetch --nocapture
+```

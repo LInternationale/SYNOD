@@ -864,3 +864,108 @@ tests used disposable local repositories.
 The implementation follows v3. The interactive merge tool still owns the
 terminal during manual resolution. That external tool was not launched in
 these checks. The protocol, public API and Git formats are unchanged.
+
+## 11. Replaying slow sync without a network connection
+
+### Design v1, pending review
+
+The earlier interactive measurements depend on a disposable test setup.
+Preserve the most important regression as an opt-in Unix integration test.
+Prove that input changes the visible screen while a real fetch is still
+blocked. Do not make test success depend on a machine meeting a millisecond
+target. Use the existing `isolated_terminal` live-client fixture, the actual
+session, a temporary bare Git remote and the existing synthetic team.
+Production code, Cargo dependencies, service configuration and the default
+offline suite must remain independent of any terminal automation tools.
+
+The Rust integration test invokes a Python 3 standard-library PTY driver
+under `tests/terminal` with its own test executable. The driver owns the
+terminal descriptors, a private scratch directory, environment and child
+process for each scenario. The fixture may optionally seed one published
+letter through the existing Git adapter and warm the verified board before
+starting the session. Keep this switch inside the test executable.
+
+Intercept the first main fetch after session startup with a temporary Git
+wrapper on the child's PATH. Handshake over a named pipe. Retain the write
+end until input has produced the expected terminal updates. Release Git,
+observe completion and check the resulting references in the bare remote.
+Exercise the composer, cached search and reader, queue navigation and
+workspace review. Include pending requests and navigation away from their
+original targets. Verify a failing driver can release the subprocess tree.
+
+Run the new test repeatedly with synthetic state and separately under
+coverage instrumentation. Run the ordinary workspace tests and nightly
+branch measurement in their usual order. Document a single offline command
+for maintainers and keep all private team data out of the fixture.
+
+### Independent review and revision v2
+
+* A plain delay can expire during startup and falsely pass against a blocking
+  client. The transport publishes its endpoint before starting the sync
+  worker. Arm the pipe only for the board repository's fetch after that
+  endpoint exists. Require a connected pipe reader before sending keys.
+  Unlink the pipe once connected and write to the open descriptor only
+  after the visible changes. Bound all waits as deadlock guards.
+* Avoid a second build or recursive test invocation. The opt-in test runs
+  only the existing fixture by exact name in each child. Use isolated
+  Python mode, a private HOME, local Git file transport, no inherited
+  credential/configuration overrides and no global environment changes.
+  Own the child process group, close the pipe on failure, reap the child
+  and clean the scratch directory. Do not hide a missing interpreter or a
+  failed child as a passing test.
+* A search character echoed by the terminal is weak evidence. Open a cached
+  letter, stage and submit a change, page through it, open the queue and
+  return to the same text. Check exactly one completion in Git. On another
+  run save multiple versions and check the final title and unchanged main.
+  Abandon a pending read-only preview, submit a workspace, move the cursor
+  and confirm that only the original directory reaches main.
+* Screen checks must account for ANSI diff rendering. Inspect new output
+  after each key sequence and use durable Git state for final assertions.
+  Run a negative control in a temporary copy of the driver and check that
+  it fails and releases its resources. Keep PTY coverage separate.
+
+Approved for test code and documentation only. No network test services,
+new Rust dependencies or application configuration are needed.
+
+### Input coverage review, revision v3
+
+The three scenarios pass, but they use a single width and never enter the
+preferences tab that supplies workspace roots. Include changing the mode in
+preferences and restoring it from the tree. Also keep a 28-column regression
+that moves focus horizontally, clicks the exposed F4 area, navigates the tree
+and leaves without changes. Use the same gate and separate temporary roots.
+
+Independent review found a no-op mouse test could pass if the function key
+were also sent. In the narrow scenario use only arrows and Tab before the
+click. Require visible preview feedback and check that neither a personal
+branch nor a new main tip appeared. Keep preferences on the normal-width
+screen so hidden labels cannot create a false result. Approved.
+
+### Implementation review
+
+| Requirement | Implementation and evidence |
+| --- | --- |
+| Reproduce a blocked writer | `tests/live_client.rs` runs the isolated client with an optional cached letter. `tests/terminal/slow_fetch.py` gates the first board fetch over a FIFO. All four scenarios passed five consecutive runs. Each performs input and checks a screen change before releasing the writer. |
+| Check real outcomes | The driver compared the exact draft title on one remote branch, counted one completion after repeated Enter, checked the reader's position after queue navigation and verified the original workspace contents after the cursor moved. The 28-column test activated F4 by mouse and checked for unintended writes. |
+| Isolate failures | The first version mistook the caret drawn between successive characters for a missing title. The driver now strips that display marker and still checks the exact stored title. A deliberate failure in a disposable copy reported failure while a save was waiting. The pipe closed and the process group, socket directory and client root were all gone after cleanup. |
+
+For an offline run with the optional PTY cases, use Git, Python 3 and an
+existing Cargo dependency cache on macOS or Linux. The ordinary suite does
+not require Python. The README includes the focused invocation.
+
+```sh
+cargo test --workspace --offline -- --include-ignored
+cargo +nightly llvm-cov --branch --workspace --offline -- --include-ignored
+```
+
+The ordinary suite passed 125 tests. Including the opt-in test passed 126
+with seven documentation tests and no skipped tests. Formatting, release
+build and diff checks passed. Clippy completed with 15 existing warnings.
+Nightly workspace branch coverage was 56.77% by default and 64.94% with
+the PTY cases. The latter covered 41.37% in `live.rs`, 28.91% in
+`letter_editor.rs` and 23.33% in `settings_tabs.rs`. The default report
+excludes integration test sources. A separate LLVM export of the same
+profiles covered 27 of 38 branches in `tests/live_client.rs`, including both
+paths of the new fixture switch. The other fixture modes, first run and MCP,
+are outside this regression. The driver follows v3. It exercises real Git
+and the terminal on a controlled link without measuring network latency.
